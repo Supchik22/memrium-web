@@ -6,11 +6,13 @@ mod desks;
 mod phonecode;
 mod dialogs;
 mod downloads;
-mod engine;
+mod lookup;
 mod icons;
 mod language;
 mod look;
 mod newtab;
+mod thumbs;
+mod touch;
 mod noted;
 mod page;
 mod pip;
@@ -40,6 +42,7 @@ use chebrium::picture::Pic;
 use chebrium::popmenu::{self, Outcome, PopMenu};
 use chebrium::ui::{Cursor, Ui};
 use chebrium::widgets::fit;
+pub(crate) use plumule::engine;
 use engine::{Engine, Said};
 use store::{Saved, Session, Store};
 use std::sync::Arc;
@@ -178,7 +181,21 @@ fn mods(m: &Modifiers) -> u8 {
 }
 
 struct Web {
+    /// when the new tab page of each tab first came up (it rises into place then)
+    nt_born: std::collections::HashMap<u32, std::time::Instant>,
+    /// previews of pages for the new tab: kept, the one being taken, and when a loaded page is to be taken
+    thumbs: thumbs::Thumbs,
+    thumb_pending: Option<String>,
+    thumb_due: Option<(u32, std::time::Instant)>,
+    /// big icons being fetched, by the address of the page they are of; and what came
+    touch_asked: std::collections::HashSet<String>,
+    touch: Option<(std::sync::mpsc::Sender<(String, u32, u32, Vec<u8>)>, std::sync::mpsc::Receiver<(String, u32, u32, Vec<u8>)>)>,
+    /// the picture behind a new tab, and the minute its clock showed
+    wallpaper: newtab::Wallpaper,
+    clock_minute: i64,
     engine: Option<Engine>,
+    /// when the engine last had to be started again after it died (a few in a short while is a loop: it is given up)
+    engine_restarts: Vec<std::time::Instant>,
     failed: Option<String>,
     open: String,
     tabs: tabs::Tabs,
@@ -274,6 +291,7 @@ struct Web {
     /// what scripts of the pages wait to be told
     asked: dialogs::Asked,
     downloads: downloads::Downloads,
+    look: lookup::Look,
     shield: shield::Shield,
     phones: sync::Phones,
     ask: Option<Ask>,
@@ -281,7 +299,7 @@ struct Web {
 
 impl Default for Web {
     fn default() -> Web {
-        Web { phone_code: Default::default(), desk: 0, front_of: Default::default(), capture: Default::default(), extensions: Default::default(), watches: Default::default(), told_progress: None, site: false, outside: None, told_tabs: Vec::new(), covered: false, held_back: Vec::new(), ask: None, phones: Default::default(), shield: Default::default(), asked: Default::default(), downloads: Default::default(), tint: None, prefs: Default::default(), prefs_file: None, settings: Default::default(), marks_told: None, buffers: Default::default(), engine: None, failed: None, open: String::new(), tabs: Default::default(), page: [0.0; 4], told: (0, 0, 0.0), typing: false, want_address: false, field: String::new(), held: 0, new_title: false, store: Default::default(), offered: Vec::new(), chosen: None, list: [0.0; 4], take_chosen: false, closed: Vec::new(), menu: None, tool_held: None, show_marks: true, icons: Default::default(), copied: None, clipping: None, noted: Default::default(), notice: None, hint: None, sound: Default::default(), pip: None, pip_asked: None, pasting: None, pasted: None, accent: None, palette: None, zooms: Default::default(), wheel: 0.0, target: Default::default(), menu_wanted: false, right_at: [0.0; 2], find: None, page_full: false, window_full: false, full_changed: false, in_new_tab: false }
+        Web { nt_born: Default::default(), thumbs: Default::default(), thumb_pending: None, thumb_due: None, touch_asked: Default::default(), touch: None, wallpaper: Default::default(), clock_minute: 0, phone_code: Default::default(), desk: 0, front_of: Default::default(), capture: Default::default(), extensions: Default::default(), watches: Default::default(), told_progress: None, site: false, outside: None, told_tabs: Vec::new(), covered: false, held_back: Vec::new(), ask: None, phones: Default::default(), shield: Default::default(), asked: Default::default(), downloads: Default::default(), look: Default::default(), tint: None, prefs: Default::default(), prefs_file: None, settings: Default::default(), marks_told: None, buffers: Default::default(), engine: None, engine_restarts: Vec::new(), failed: None, open: String::new(), tabs: Default::default(), page: [0.0; 4], told: (0, 0, 0.0), typing: false, want_address: false, field: String::new(), held: 0, new_title: false, store: Default::default(), offered: Vec::new(), chosen: None, list: [0.0; 4], take_chosen: false, closed: Vec::new(), menu: None, tool_held: None, show_marks: true, icons: Default::default(), copied: None, clipping: None, noted: Default::default(), notice: None, hint: None, sound: Default::default(), pip: None, pip_asked: None, pasting: None, pasted: None, accent: None, palette: None, zooms: Default::default(), wheel: 0.0, target: Default::default(), menu_wanted: false, right_at: [0.0; 2], find: None, page_full: false, window_full: false, full_changed: false, in_new_tab: false }
     }
 }
 
@@ -460,6 +478,40 @@ impl Web {
         }
     }
 
+    /// The engine died (WebKit itself may fall, for one on reload): it is started again and every page is left asleep, so
+    /// that the one in front, and each other when shown, loads again from its address. Three deaths in a minute are given up.
+    fn restart_engine(&mut self) {
+        let now = std::time::Instant::now();
+        self.engine_restarts.retain(|t| now.duration_since(*t).as_secs() < 60);
+        let waker = self.asked.waker.clone();
+        let Some(waker) = waker.filter(|_| self.engine_restarts.len() < 3) else {
+            self.failed = Some("The engine stopped".into());
+            return;
+        };
+        self.engine_restarts.push(now);
+        // (the new engine knows nothing: the size of the page, the zoom and the marks are told again)
+        (self.told, self.marks_told, self.told_progress) = ((0, 0, 0.0), None, None);
+        let ids: Vec<u32> = self.tabs.all().filter(|t| t.own.is_none() && !t.uri.is_empty()).map(|t| t.id).collect();
+        for id in ids {
+            self.asked.forget(id);
+            self.drop_shared(id);
+            if let Some(t) = self.tabs.get(id) {
+                (t.asleep, t.memory, t.loading, t.frame, t.full) = (true, 0, false, None, false);
+            }
+        }
+        match Engine::start(waker) {
+            Ok(e) => {
+                self.engine = Some(e);
+                self.failed = None;
+                self.tell_shield();
+                self.tell_sites();
+                self.tell_language();
+                self.shown_changed();
+            }
+            Err(why) => self.failed = Some(why),
+        }
+    }
+
     /// Lets the tab's page go: its address and name stay, and it is loaded again when shown.
     pub(crate) fn sleep_tab(&mut self, id: u32, heavy: bool) {
         let front = self.tabs.peek().is_some_and(|t| t.id == id);
@@ -488,6 +540,33 @@ impl Web {
         let over: Vec<u32> = self.tabs.all().filter(|t| t.memory > if Some(t.id) == front { limit.saturating_mul(2) } else { limit }).map(|t| t.id).collect();
         for id in over {
             self.sleep_tab(id, true);
+        }
+    }
+
+    /// Puts to sleep the tabs that have been left alone for long, and, when the system is short of memory, the biggest
+    /// one left behind. The front tab, one that sounds, one in the little window and the browser's own pages are kept.
+    fn sleep_idle(&mut self) {
+        let now = std::time::Instant::now();
+        let front = self.tabs.peek().map(|t| t.id);
+        for t in self.tabs.all_mut() {
+            t.idle_since = if Some(t.id) == front { None } else { t.idle_since.or(Some(now)) };
+        }
+        let pip = self.pip.as_ref().map(|p| p.tab);
+        let after = std::time::Duration::from_secs(u64::from(self.prefs.tab_idle) * 60);
+        let can = |t: &tabs::Tab| !t.asleep && t.own.is_none() && !t.uri.is_empty() && !t.audible && Some(t.id) != front && Some(t.id) != pip;
+        let mut sleepy: Vec<u32> = if self.prefs.tab_idle == 0 {
+            Vec::new()
+        } else {
+            self.tabs.all().filter(|t| can(t) && t.idle_since.is_some_and(|s| now.duration_since(s) >= after)).map(|t| t.id).collect()
+        };
+        // (short of memory: the biggest of those left alone for a minute goes, one at a time, as the next look will see)
+        if sleepy.is_empty() && short_of_memory() {
+            let minute = std::time::Duration::from_secs(60);
+            let biggest = self.tabs.all().filter(|t| can(t) && t.idle_since.is_some_and(|s| now.duration_since(s) >= minute)).max_by_key(|t| t.memory).map(|t| t.id);
+            sleepy.extend(biggest);
+        }
+        for id in sleepy {
+            self.sleep_tab(id, false);
         }
     }
 
@@ -598,6 +677,7 @@ impl Web {
             own => look::parse_color(own),
         };
         if wanted.is_none() && self.tint.is_none() {
+            look::follow_ground(ui, usual.bar);
             return (usual, false);
         }
         // it flows from one colour to the next, and back to the usual one
@@ -611,6 +691,7 @@ impl Web {
         }
         self.tint = (wanted.is_some() || moving).then_some(now);
         if self.tint.is_none() {
+            look::follow_ground(ui, usual.bar);
             return (usual, false);
         }
         let (colors, ink) = look::tinted(now);
@@ -619,6 +700,59 @@ impl Web {
     }
 
     /// True when the engine said anything.
+    /// The icon of the page in front, in one colour, over the free part of the tab row (`span`: from where the tabs and the
+    /// plus end to where the window's buttons begin), as a pattern with every other row shifted by half.
+    fn header_pattern(&self, ui: &mut Ui<'_>, ground: [f32; 3], span: [f32; 2]) {
+        if !self.prefs.header_pattern || span[1] - span[0] < 30.0 {
+            return;
+        }
+        let Some(mark) = self.tabs.peek().and_then(|t| self.icons.pattern(&t.uri, !look::light(ground))) else { return };
+        let area = [span[0], 3.0, span[1] - span[0], tabs::STRIP - 6.0];
+        ui.push_clip(area);
+        let (cell, size) = (30.0, 18.0);
+        let src = [0.0, 0.0, mark.pixels().1 as f32, mark.pixels().2 as f32];
+        // (anchored to the window's left edge: the pattern stays where it is as the tabs come and go)
+        let first = (area[0] / cell).floor() as i32 - 1;
+        let last = ((area[0] + area[2]) / cell).ceil() as i32 + 1;
+        for row in 0..2 {
+            for column in first..=last {
+                let x = column as f32 * cell + (row % 2) as f32 * cell / 2.0;
+                ui.picture([x, 3.0 + row as f32 * cell / 2.0 + 2.0, size, size], &mark, src, 0.12);
+            }
+        }
+        ui.pop_clip();
+    }
+
+    /// How far a browser page of tab `id` has come up (0 to 1) since it was first drawn: a tab that was just opened has it
+    /// rise into place; a frame is asked for while it does. With "Tabs move smoothly" off it is always there.
+    pub(crate) fn arrival(&mut self, id: u32, host: &mut Host) -> f32 {
+        if !self.prefs.moving_tabs {
+            return 1.0;
+        }
+        let t = self.nt_born.entry(id).or_insert_with(std::time::Instant::now).elapsed().as_secs_f32() / 0.45;
+        if t < 1.0 {
+            host.redraw = true;
+        }
+        1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+    }
+
+    /// A page that has loaded and been looked at for a moment is asked for, once, as the preview of its site: only while the
+    /// new tab shows previews, for pages in front and not covered, and for a site not done in the last hours.
+    fn ask_for_preview(&mut self, host: &Host) {
+        let Some((tab, due)) = self.thumb_due else { return };
+        if std::time::Instant::now() < due {
+            return;
+        }
+        self.thumb_due = None;
+        let front = self.tabs.peek().filter(|t| t.id == tab && !t.asleep && !t.loading && t.own.is_none());
+        let site = front.and_then(|t| icons::site(&t.uri).map(String::from));
+        let busy = self.thumb_pending.is_some() || self.capture.asked.is_some() || self.page_full || host.covered;
+        if let Some(site) = site.filter(|s| !busy && self.prefs.newtab.tiles == newtab::Tiles::Preview && !self.thumbs.fresh(s)) {
+            self.thumb_pending = Some(site);
+            self.tell(format_args!("snap"));
+        }
+    }
+
     fn take(&mut self) -> bool {
         let Some(e) = &mut self.engine else { return false };
         let mut heard = false;
@@ -673,7 +807,19 @@ impl Web {
                     }
                 }
                 Said::Progress(id, v) => self.tabs.get(id).into_iter().for_each(|t| t.progress = v),
-                Said::Loading(id, v) => self.tabs.get(id).into_iter().for_each(|t| t.loading = v),
+                Said::Loading(id, v) => {
+                    self.tabs.get(id).into_iter().for_each(|t| t.loading = v);
+                    // (a page that has loaded is looked at again in a moment, for its preview)
+                    if !v && self.prefs.newtab.tiles == newtab::Tiles::Preview {
+                        self.thumb_due = Some((id, std::time::Instant::now() + std::time::Duration::from_millis(2500)));
+                        if let Some(w) = self.asked.waker.clone() {
+                            std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_millis(2600));
+                                w.wake();
+                            });
+                        }
+                    }
+                }
                 Said::History { tab, back, forward } => self.tabs.get(tab).into_iter().for_each(|t| (t.back, t.forward) = (back, forward)),
                 Said::Pointer(id, v) => self.tabs.get(id).into_iter().for_each(|t| t.over = v.clone()),
                 Said::Status(id, v) => self.tabs.get(id).into_iter().for_each(|t| t.status = v.clone()),
@@ -685,6 +831,23 @@ impl Web {
                 Said::Icon { tab, w, h, data } => {
                     if let Some(t) = self.tabs.get(tab) {
                         self.icons.put(&t.uri, w, h, data);
+                    }
+                }
+                Said::TouchIcon(tab, url) => {
+                    let page = self.tabs.get(tab).map(|t| t.uri.clone()).unwrap_or_default();
+                    let host = icons::site(&page).map(String::from);
+                    // (once for a site in a run, and not for one that has its big icon already)
+                    if let Some(host) = host.filter(|h| !self.icons.is_big(&page) && self.touch_asked.insert(h.clone())) {
+                        let tx = self.touch.get_or_insert_with(std::sync::mpsc::channel).0.clone();
+                        let wake = self.asked.waker.clone();
+                        std::thread::spawn(move || {
+                            if let Some((w, h, data)) = touch::find(&url).and_then(|u| touch::fetch(&u)) {
+                                let _ = tx.send((format!("https://{host}/"), w, h, data));
+                                if let Some(wake) = wake {
+                                    wake.wake();
+                                }
+                            }
+                        });
                     }
                 }
                 Said::Copy(text) => match self.clipping.take().filter(|c| c.2.elapsed().as_secs() < 3) {
@@ -753,7 +916,14 @@ impl Web {
             self.extension_marked(n);
         }
         if let Some((data, w, h)) = snapped {
-            self.snapped(data, w, h);
+            if let Some(host) = self.thumb_pending.take() {
+                // (the picture asked for the new tab's preview, not for a capture)
+                if let Some(data) = data {
+                    self.thumbs.put(&host, &data, w, h);
+                }
+            } else {
+                self.snapped(data, w, h);
+            }
         }
         if weighed {
             self.keep_memory();
@@ -785,7 +955,7 @@ impl Web {
         }
         if ended {
             self.engine = None;
-            self.failed = Some("The engine stopped".into());
+            self.restart_engine();
         }
         heard
     }
@@ -915,6 +1085,7 @@ impl Web {
                 // (the icons would tell where one has been)
                 let marked = self.store.bookmarks.iter().filter(|b| !b.removed).map(|b| b.url.as_str());
                 self.icons.forget_all_but(marked.chain(self.tabs.all().map(|t| t.uri.as_str())));
+                self.thumbs.clear();
             }
             Ask::Bookmark { url, title } => {
                 if self.store.bookmarked(&url) {
@@ -1027,6 +1198,7 @@ impl App for Web {
         self.speak();
         self.desk = memrium_core::webtabs::desk();
         self.capture.waker = Some(waker.clone());
+        self.look.start(waker.clone());
         self.extensions.waker = Some(waker.clone());
         self.extensions.load();
         // (nothing else may wake the program when a watched page's time comes)
@@ -1035,7 +1207,8 @@ impl App for Web {
             std::thread::sleep(std::time::Duration::from_secs(61));
             minute.wake();
         });
-        if self.store.keeps_session() {
+        // (only the main profile answers to other programs asking for tabs: they ask one place)
+        if self.store.keeps_session() && crate::engine::profile_name().is_none() {
             let (say, heard) = std::sync::mpsc::channel();
             let wake = waker.clone();
             match memrium_core::webtabs::listen(move |line| {
@@ -1124,7 +1297,20 @@ impl App for Web {
         }
         self.ask_for_buffers(host);
         host.redraw |= self.take();
+        host.redraw |= self.wallpaper.poll();
+        self.ask_for_preview(host);
+        if let Some((_, rx)) = &self.touch {
+            for (url, w, h, data) in rx.try_iter() {
+                self.icons.put_big(&url, w, h, data);
+                host.redraw = true;
+            }
+        }
+        // (the clock of a new tab moves at the minute: the program is woken for it every minute)
+        if self.prefs.newtab.clock && self.tabs.peek().is_some_and(|t| t.own == Some(tabs::Own::NewTab)) {
+            host.redraw |= self.clock_stale();
+        }
         host.redraw |= self.hear_outside();
+        self.sleep_idle();
         self.take_capture(host);
         host.redraw |= self.shield.take();
         host.redraw |= self.take_phone();
@@ -1227,6 +1413,18 @@ impl App for Web {
                 Keysym::Escape => self.asked.key = Some(false),
                 _ => return !prompt,
             }
+            host.redraw = true;
+            return true;
+        }
+        if event.keysym == Keysym::space && !self.look.is_open() && self.downloads.open && !self.typing {
+            if let Some(p) = self.downloads.hot.clone() {
+                self.look.show(memrium_quicklook::Source::path(p));
+                host.redraw = true;
+                return true;
+            }
+        }
+        if self.look.is_open() && event.keysym == Keysym::Escape {
+            self.look.src = None;
             host.redraw = true;
             return true;
         }
@@ -1363,7 +1561,7 @@ impl App for Web {
             _ => 0,
         };
         // an open menu keeps the pointer from the page (a release still ends what was held there)
-        if (self.menu.is_some() || at.is_some() && (self.asked_here().is_some() || self.downloads.over(ev.pos) || self.shield.over(ev.pos) || self.noted.over(ev.pos) || self.phone_code.over(ev.pos))) && !matches!(ev.kind, PointerKind::Release { .. }) {
+        if (self.menu.is_some() || self.look.is_open() || at.is_some() && (self.asked_here().is_some() || self.downloads.over(ev.pos) || self.shield.over(ev.pos) || self.noted.over(ev.pos) || self.phone_code.over(ev.pos))) && !matches!(ev.kind, PointerKind::Release { .. }) {
             return false;
         }
         if let Some(r) = self.find.as_ref().map(|f| f.rect) {
@@ -1462,6 +1660,15 @@ impl App for Web {
     }
 
     fn draw(&mut self, ui: &mut Ui<'_>, size: [f32; 2], host: &mut Host) {
+        // (the accent of the page in front: the colour its page asked for, else the colour of its icon; the frame's own ui)
+        if self.prefs.page_accent {
+            let page = self.tabs.peek().filter(|t| t.own.is_none()).and_then(|t| {
+                t.theme.and_then(|c| look::accent_of(c.map(|v| v as f32 / 255.0))).or_else(|| self.icons.colour(&t.uri).and_then(look::accent_of))
+            });
+            if let Some(a) = page {
+                ui.accent = a;
+            }
+        }
         self.take();
         self.hand_over(host);
         self.open_wanted_menu();
@@ -1499,6 +1706,7 @@ impl App for Web {
         c.ground(ui, [0.0, 0.0, w, tabs::STRIP], c.frame, c.frame_alpha);
         let room = chrome::button_room(host);
         let drawn = self.tabs.draw(ui, [room[0].max(12.0), w - room[1].max(8.0)], host.scale, c, &self.icons);
+        self.header_pattern(ui, c.frame, [self.tabs.row_end() + 40.0, w - room[1].max(8.0) - 6.0]);
         let used = drawn.used;
         self.pressed_tab(ui, drawn, host);
         top = self.toolbar(ui, w, c, host);
@@ -1538,7 +1746,7 @@ impl App for Web {
             self.tell(format_args!("marks {} {}", u8::from(marks.0), u8::from(marks.1)));
         }
         // the list of downloads lies over the page: what is under it hears nothing
-        let under = (self.downloads.over(ui.mouse) || self.shield.over(ui.mouse)).then(|| popmenu::shield(ui));
+        let under = (self.downloads.over(ui.mouse) || self.shield.over(ui.mouse) || self.look.is_open()).then(|| popmenu::shield(ui));
         let foreign = t.shared.filter(|_| host.dmabuf && self.failed.is_none()).and_then(|(n, serial)| Some((self.buffers.show(n)?, serial)));
         let covered = foreign.is_some();
         if let Some((buffer, serial)) = foreign {
@@ -1564,7 +1772,16 @@ impl App for Web {
                     host.redraw = true;
                 }
             }
-            _ if t.own == Some(tabs::Own::Settings) => self.settings_page(ui, self.page, c, host),
+            _ if t.own == Some(tabs::Own::Settings) => {
+                // a page opened from the menu rises into place out of the colour of the window
+                let come = self.arrival(t.id, host);
+                let page = self.page;
+                ui.fill(page, 0.0, c.bar, 1.0);
+                ui.push_clip(page);
+                self.settings_page(ui, [page[0], page[1] + (1.0 - come) * 22.0, page[2], page[3]], c, host);
+                ui.fill(page, 0.0, c.bar, (1.0 - come).powi(2));
+                ui.pop_clip();
+            }
             _ if t.own == Some(tabs::Own::NewTab) => self.new_tab_page(ui, self.page, c, host),
             (_, Some(why)) => {
                 ui.fill(self.page, 0.0, c.bar, 1.0);
@@ -1618,11 +1835,14 @@ impl App for Web {
             held.restore(ui);
         }
         self.downloads_list(ui, w, top, host);
+        self.look_card(ui, size, host);
         self.shield_panel(ui, w, top, host);
         self.script_question(ui, w, top, host);
         if let (Some(held), Some(menu)) = (held, &mut self.menu) {
             // (a page on a surface of its own cannot be blurred from here: glass over it would be see-through and unreadable)
             menu.solid = covered;
+            // (in the header's colours, when asked for: the ground the bar has, written on as the header is)
+            menu.tint = self.tint.filter(|_| self.prefs.menu_follows).map(look::menu_ground);
             let out = menu.draw(ui, held, size);
             host.redraw = true;
             let marked = menu.marked.take();
@@ -1650,11 +1870,24 @@ impl App for Web {
     }
 }
 
+/// The window's name for the Dock and the compositor: a site's own, or the browser's, which has the profile's in it (so
+/// that the windows of two profiles are not taken for one program, nor grouped as tabs).
+fn window_id(site: Option<&str>, profile: Option<&str>) -> String {
+    match (site, profile) {
+        (Some(id), _) => id.to_string(),
+        (None, Some(p)) => format!("memrium-web.{p}"),
+        (None, None) => "memrium-web".to_string(),
+    }
+}
+
 fn main() {
     let prefs_file = settings::Prefs::path();
     let prefs = settings::Prefs::load(&prefs_file);
     // (a name that is a file here is that file, as in other browsers)
     let mut args = std::env::args().skip(1).peekable();
+    // `--profile NAME`: the window of a profile of its own (own logins, history, bookmarks and tabs)
+    let profile = args.next_if(|a| a == "--profile").and_then(|_| args.next());
+    engine::use_profile(profile.as_deref());
     let site = args.next_if(|a| a == "--site").is_some();
     // (a name that is a file here is that file, as in other browsers)
     let open = args.next().and_then(|a| std::fs::canonicalize(&a).ok().map(|p| file_address(&p)).or_else(|| address(&a, prefs.search_url()))).unwrap_or_default();
@@ -1662,21 +1895,67 @@ fn main() {
     // a site's program keeps no tabs and no history: the browser's files stay the browser's
     let store = if id.is_some() { Store::default() } else { Store::open(&engine::data_dir()) };
     let icons = icons::Icons::open(&engine::data_dir());
+    let thumbs = thumbs::Thumbs::open(&engine::data_dir());
     // (only the window that keeps the tabs watches: one notification for a change)
     let watches = if store.keeps_session() { watch::Watches::open(&engine::data_dir()) } else { Default::default() };
     let zooms = zoom::Zooms::open(&engine::data_dir());
-    let mut web = Web { watches, site: id.is_some(), open, store, icons, zooms, prefs, ..Default::default() };
+    let mut web = Web { thumbs, watches, site: id.is_some(), open, store, icons, zooms, prefs, ..Default::default() };
     web.shield.dir = Some(engine::data_dir().join("filters"));
     web.phones = sync::Phones::open(&engine::data_dir());
     web.apply_prefs();
     // (kept from now on: only what is changed by hand is written)
     web.prefs_file = Some(prefs_file);
-    app::run(Config::new("Memrium Web", id.as_deref().unwrap_or("memrium-web")).size(1180, 780).min_size(520, 360).decorations(Decorations::Client), web);
+    app::run(Config::new("Memrium Web", &window_id(id.as_deref(), engine::profile_name())).size(1180, 780).min_size(520, 360).decorations(Decorations::Client), web);
+}
+
+/// The system has little memory left: under a tenth of it is available (or under 1 GB).
+fn short_of_memory() -> bool {
+    let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let kb = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.trim().trim_end_matches("kB").trim().parse::<u64>().ok());
+    match (kb("MemTotal:"), kb("MemAvailable:")) {
+        (Some(total), Some(free)) => free < total / 10 || free < 1024 * 1024,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tab_left_alone_goes_to_sleep_unless_it_is_in_front_or_sounds() {
+        let mut web = Web::default();
+        web.prefs.tab_idle = 30;
+        let ids: Vec<u32> = (0..4).map(|i| {
+            let id = web.tabs.add();
+            web.tabs.current().uri = format!("https://example.com/{i}");
+            id
+        }).collect();
+        let front = web.tabs.peek().map(|t| t.id).unwrap();
+        // (all but the front one were left an hour ago; one of them plays music)
+        let hour_ago = std::time::Instant::now() - std::time::Duration::from_secs(3600);
+        let music = *ids.iter().find(|&&id| id != front).unwrap();
+        for t in web.tabs.all_mut() {
+            t.idle_since = Some(hour_ago);
+            t.audible = t.id == music;
+        }
+        web.sleep_idle();
+        for &id in &ids {
+            let asleep = web.tabs.get(id).unwrap().asleep;
+            assert_eq!(asleep, id != front && id != music, "tab {id}");
+        }
+        // the front tab is not counted as left alone, and never asked to wait
+        assert_eq!(web.tabs.get(front).unwrap().idle_since, None);
+        // never: nothing sleeps
+        let mut web = Web::default();
+        web.prefs.tab_idle = 0;
+        web.tabs.add();
+        web.tabs.current().uri = "https://example.com/".into();
+        web.tabs.add();
+        web.tabs.all_mut().for_each(|t| t.idle_since = Some(hour_ago));
+        web.sleep_idle();
+        assert!(web.tabs.all().all(|t| !t.asleep));
+    }
 
     #[test]
     fn typed_things_become_addresses() {
@@ -1787,6 +2066,151 @@ mod window_tests {
         assert!(!r.app.page_full && !r.app.tabs.current().full);
     }
 
+    /// The page of a new tab in each look of its shortcuts (`WEB_SHOTS=/dir` saves the pictures).
+    #[test]
+    fn a_new_tab_shows_its_shortcuts_in_every_look() {
+        use crate::newtab::Tiles;
+        for (name, tiles) in [("light", Tiles::Square), ("square", Tiles::Square), ("round", Tiles::Round), ("card", Tiles::Card), ("bare", Tiles::Bare), ("preview", Tiles::Preview)] {
+            let mut r = Rig::new(name != "light", Sheet::memrium());
+            r.app.prefs_file = None;
+            r.app.prefs.newtab.tiles = tiles;
+            r.app.prefs.newtab.clock = true;
+            for url in ["https://youtube.com/", "https://steamdb.info/", "https://venice.ai/", "https://github.com/", "https://naurok.ua/", "https://tiktok.com/", "https://wikipedia.org/"] {
+                r.app.store.visit(url);
+            }
+            // a plain white square (as Venice's), a coloured one with its own shape, and a big one
+            r.app.icons.put("https://venice.ai/", 32, 32, vec![255; 32 * 32 * 4]);
+            let mut shaped = vec![0u8; 32 * 32 * 4];
+            for y in 4..28 {
+                for x in 4..28 {
+                    shaped[(y * 32 + x) * 4..][..4].copy_from_slice(&[40, 120, 230, 255]);
+                }
+            }
+            r.app.icons.put("https://naurok.ua/", 32, 32, shaped);
+            r.app.icons.put_big("https://github.com/", 64, 64, [20u8, 20, 20, 255].repeat(64 * 64));
+            // a round mark on see-through ground, and a white square with a dark mark (cards without a page picture)
+            let mut round = vec![0u8; 48 * 48 * 4];
+            let mut mark = vec![255u8; 48 * 48 * 4];
+            for y in 0..48usize {
+                for x in 0..48usize {
+                    let (dx, dy) = (x as f32 - 23.5, y as f32 - 23.5);
+                    if dx * dx + dy * dy < 18.0 * 18.0 && !(dx.abs() < 4.0 && dy < 6.0) {
+                        round[(y * 48 + x) * 4..][..4].copy_from_slice(&[230, 160, 40, 255]);
+                    }
+                    if (14..34).contains(&x) && ((14..20).contains(&y) || (x > 21 && x < 27)) {
+                        mark[(y * 48 + x) * 4..][..4].copy_from_slice(&[20, 20, 20, 255]);
+                    }
+                }
+            }
+            r.app.icons.put("https://tiktok.com/", 48, 48, round);
+            r.app.icons.put("https://wikipedia.org/", 48, 48, mark);
+            if tiles == Tiles::Preview {
+                // pages as they were seen: a header, a picture and lines, in a few colours
+                let dir = std::env::temp_dir().join(format!("memrium-web-shot-{}", std::process::id()));
+                r.app.thumbs = thumbs::Thumbs::open(&dir);
+                for (i, host) in ["github.com", "youtube.com", "naurok.ua", "venice.ai"].iter().enumerate() {
+                    let (pw, ph) = (1100usize, 700usize);
+                    let mut page = Vec::with_capacity(pw * ph * 4);
+                    for y in 0..ph {
+                        for x in 0..pw {
+                            let px: [u8; 4] = if y < 70 { [60 + i as u8 * 30, 40, 30, 255] } else if (200..460).contains(&x) && (120..380).contains(&y) { [200, 140 + i as u8 * 20, 60, 255] } else if y % 40 < 8 && x > 520 { [120, 110, 100, 255] } else { [245, 245, 245, 255] };
+                            page.extend_from_slice(&px);
+                        }
+                    }
+                    r.app.thumbs.put(host, &page, pw as u32, ph as u32);
+                }
+            }
+            r.app.tabs.current().own = Some(tabs::Own::NewTab);
+            r.settle();
+            r.shot(&format!("newtab-{name}.png"));
+        }
+    }
+
+    /// A page opened from the menu comes up out of the window's colour (`WEB_SHOTS=/dir` saves its first frames).
+    #[test]
+    fn the_settings_page_rises_in_when_it_is_opened() {
+        let mut r = Rig::new(true, Sheet::memrium());
+        r.app.prefs_file = None;
+        let mut host = Host::default();
+        r.app.open_settings(None);
+        r.frame();
+        let first = r.buf.clone();
+        r.shot("settings-first.png");
+        assert!(r.app.nt_born.len() == 1);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        r.frame();
+        r.frame();
+        r.shot("settings-settled.png");
+        assert_ne!(first, r.buf, "the first frame is not the settled one");
+        // with the motion off it is there at once
+        let mut q = Rig::new(true, Sheet::memrium());
+        q.app.prefs_file = None;
+        q.app.prefs.moving_tabs = false;
+        q.app.open_settings(None);
+        q.frame();
+        let tab = q.app.tabs.current().id;
+        assert_eq!(q.app.arrival(tab, &mut host), 1.0);
+    }
+
+    /// With "Menus in the header's colours" a menu is drawn on the header's ground and written on as it is (`WEB_SHOTS=/dir`).
+    #[test]
+    fn a_menu_can_follow_the_colours_of_the_header() {
+        let mut r = Rig::new(false, Sheet::memrium());
+        r.app.prefs_file = None;
+        r.app.prefs.header = std::env::var("MENU_HEADER").unwrap_or("#1b2838".into());
+        r.app.prefs.menu_follows = true;
+        r.app.apply_prefs();
+        r.settle();
+        r.app.menu = Some(PopMenu::new([700.0, 90.0], r.app.main_menu()));
+        r.settle();
+        assert!(r.app.menu.as_ref().unwrap().tint.is_some());
+        r.shot("menu-follows-header.png");
+        r.app.prefs.menu_follows = false;
+        r.settle();
+        assert!(r.app.menu.as_ref().unwrap().tint.is_none());
+    }
+
+    /// With "Accent from the page" the accent is the front page's own colour (`WEB_SHOTS=/dir`).
+    #[test]
+    fn the_accent_can_come_from_the_page() {
+        let mut r = Rig::new(true, Sheet::memrium());
+        r.app.prefs_file = None;
+        r.app.prefs.page_accent = true;
+        let id = r.app.tabs.add();
+        let t = r.app.tabs.get(id).unwrap();
+        (t.title, t.uri, t.theme) = ("itch".into(), "https://itch.example/".into(), Some([250, 92, 92]));
+        r.app.tabs.at = r.app.tabs.list.len() - 1;
+        r.settle();
+        r.app.menu = Some(PopMenu::new([700.0, 90.0], r.app.main_menu()));
+        r.state.pointer_move([760.0, 168.0]);
+        r.settle();
+        r.shot("accent-from-page.png");
+        assert!(look::accent_of([250.0 / 255.0, 92.0 / 255.0, 92.0 / 255.0]).is_some());
+        assert!(look::accent_of([0.5, 0.5, 0.5]).is_none() && look::accent_of([0.0, 0.0, 0.0]).is_none());
+    }
+
+    /// With the header following the pages, the tabs behind may be in their own pages' colours (`WEB_SHOTS=/dir`).
+    #[test]
+    fn tabs_behind_can_be_in_the_colours_of_their_pages() {
+        let mut r = Rig::new(true, Sheet::memrium());
+        r.app.prefs_file = None;
+        r.app.prefs.header = "page".into();
+        r.app.prefs.page_tabs = true;
+        r.app.apply_prefs();
+        assert!(r.app.tabs.page_colours);
+        for (title, colour) in [("Steam", [13u8, 17, 23]), ("Chess", [0, 0, 0]), ("Docs", [250, 250, 250])] {
+            let id = r.app.tabs.add();
+            let t = r.app.tabs.get(id).unwrap();
+            (t.title, t.uri, t.theme) = (title.into(), format!("https://{}.example/", title.to_lowercase()), Some(colour));
+        }
+        r.app.tabs.at = 2;
+        r.settle();
+        r.shot("tabs-page-colours.png");
+        r.app.prefs.page_tabs = false;
+        r.app.apply_prefs();
+        assert!(!r.app.tabs.page_colours);
+    }
+
     /// Entries of the menu go beside its button by the right button, are pressed there, move by a drag and come off.
     #[test]
     fn menu_entries_are_pinned_pressed_moved_and_taken_off() {
@@ -1847,6 +2271,27 @@ mod window_tests {
     }
 
     #[test]
+    fn every_entry_of_the_menu_has_an_icon() {
+        let mut r = Rig::new(true, Sheet::memrium());
+        r.app.prefs_file = None;
+        let items = r.app.main_menu();
+        fn bare<'a>(items: &'a [Item], out: &mut Vec<&'a str>) {
+            for i in items.iter().filter(|i| !i.separator) {
+                if i.icon.is_empty() && i.pic.is_none() {
+                    out.push(&i.label);
+                }
+                bare(&i.sub, out);
+            }
+        }
+        let mut without = Vec::new();
+        bare(&items, &mut without);
+        assert!(without.is_empty(), "{without:?}");
+        r.app.menu = Some(PopMenu::new([820.0, 90.0], items));
+        r.settle();
+        r.shot("menu.png");
+    }
+
+    #[test]
     fn the_sites_switches_are_under_the_shield() {
         let mut r = Rig::new(true, Sheet::memrium());
         r.app.prefs_file = None;
@@ -1868,6 +2313,12 @@ mod window_tests {
                 r.app.open_settings(Some(settings::Section::Look));
                 r.settle();
                 r.shot(&format!("look-{name}-{look}.png"));
+                // a field being typed in is an outline, not a fill (a rig of its own: the field keeps the focus)
+                let mut typing = Rig::new(dark, sheet);
+                typing.app.open_settings(Some(settings::Section::Look));
+                typing.app.want_address = true;
+                typing.settle();
+                typing.shot(&format!("focus-{name}-{look}.png"));
                 if name != "memrium" && name != "mono" {
                     continue;
                 }
@@ -1887,6 +2338,14 @@ mod window_tests {
                 r.app.downloads.ended(2, None);
                 r.settle();
                 r.shot(&format!("downloads-{name}-{look}.png"));
+                // Quick Look of a download (bytes here, so that nothing has to be on disk)
+                r.app.look.show(memrium_quicklook::Source::bytes("tickets.md", b"# Tickets\n\nLviv - Kyiv, **12 Dec**, 07:40\n\n- coach 5, seat 14\n- bring the passport\n".to_vec()));
+                r.settle();
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                r.settle();
+                r.shot(&format!("lookup-{name}-{look}.png"));
+                assert!(r.app.look.is_open());
+                r.app.look.src = None;
                 (r.app.downloads.open, r.app.shield.open) = (false, true);
                 r.app.find = Some(page::Find { text: "lviv".into(), count: Some(3), ..Default::default() });
                 r.app.notice = Some(("Saved to Myelin".into(), std::time::Instant::now()));

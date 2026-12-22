@@ -1,0 +1,14 @@
+[package]
+name = "plumule"
+version = "0.1.0"
+edition = "2021"
+description = "Plumule: a light web page for any Memrium program. Starts the web engine (WPE WebKit) and speaks to it; Memrium Web and the programs that show small pieces of the web share this one."
+license = "GPL-3.0-or-later"
+
+[dependencies]
+chebrium = { git = "https://github.com/Supchik22/chebrium" }
+libc = "0.2"
+
+[dev-dependencies]
+# the example that saves a snapshot
+image = { version = "0.25", default-features = false, features = ["png"] }

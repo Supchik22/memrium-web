@@ -44,6 +44,13 @@ fn page_language_at(code: &str) -> usize {
 
 const LIMITS: [(u32, &str); 4] = [(1024, "1 GB"), (2048, "2 GB"), (4096, "4 GB"), (0, "No limit")];
 
+/// How long a tab may be left alone before it is put to sleep, minutes.
+const IDLES: [(u32, &str); 6] = [(0, "Never"), (10, "10 minutes"), (30, "30 minutes"), (60, "1 hour"), (180, "3 hours"), (720, "12 hours")];
+
+fn idle_at(minutes: u32) -> usize {
+    IDLES.iter().position(|l| l.0 == minutes).unwrap_or(3)
+}
+
 fn limit_at(mb: u32) -> usize {
     LIMITS.iter().position(|l| l.0 == mb).unwrap_or(1)
 }
@@ -92,15 +99,27 @@ pub struct Prefs {
     /// a tab behind the front one taking more memory than this (MB) is put to sleep, the front one past twice as
     /// much; 0: no limit
     pub tab_memory: u32,
+    /// a tab left alone this many minutes is put to sleep (it keeps its name and address); 0: never
+    pub tab_idle: u32,
     /// each desktop has its own tabs
     pub tabs_per_desktop: bool,
+    /// with the header following the page: the tabs behind the front one are in the colours of their own pages
+    pub page_tabs: bool,
+    /// the empty part of the tab row has the icon of the page in front laid over it as a pattern
+    pub header_pattern: bool,
+    /// the accent (selections, switches, the highlighted menu row) is the page's own colour, not the system's
+    pub page_accent: bool,
+    /// the context menu is in the colours of the header, as the window is, not of the theme
+    pub menu_follows: bool,
+    /// how the page of a new tab looks (a table in the file)
+    pub newtab: crate::newtab::NewTab,
     /// what is turned on for single sites (kept last: a table in the file)
     pub sites: std::collections::BTreeMap<String, crate::sites::SiteRules>,
 }
 
 impl Default for Prefs {
     fn default() -> Prefs {
-        Prefs { search: SEARCHES[0].0.into(), home: HOME.into(), restore: true, bookmarks_bar: true, panel_bookmarks: false, layout: LAYOUTS[0].0.into(), header: "default".into(), glass: false, glass_clear: 55, panel_height: 46, front_share: 42, icon_tabs: false, history_buttons: true, reload_button: true, tools: Vec::new(), block_ads: true, unblocked: Vec::new(), zoom: crate::zoom::USUAL, round_selection: true, moving_selection: true, moving_tabs: true, language: String::new(), page_language: String::new(), tab_memory: 2048, tabs_per_desktop: false, sites: Default::default() }
+        Prefs { search: SEARCHES[0].0.into(), home: HOME.into(), restore: true, bookmarks_bar: true, panel_bookmarks: false, layout: LAYOUTS[0].0.into(), header: "default".into(), glass: false, glass_clear: 55, panel_height: 46, front_share: 42, icon_tabs: false, history_buttons: true, reload_button: true, tools: Vec::new(), block_ads: true, unblocked: Vec::new(), zoom: crate::zoom::USUAL, round_selection: true, moving_selection: true, moving_tabs: true, language: String::new(), page_language: String::new(), tab_memory: 2048, tab_idle: 60, tabs_per_desktop: false, page_tabs: false, header_pattern: true, page_accent: false, menu_follows: false, newtab: Default::default(), sites: Default::default() }
     }
 }
 
@@ -214,6 +233,8 @@ pub struct Page {
     scroll: f32,
     /// the home address while it is typed
     home: String,
+    /// the name of a profile that is being made, while it is typed
+    new_profile: String,
     /// what is looked for among the bookmarks or in the history
     search: String,
     /// the plate under the chosen section, gliding
@@ -226,6 +247,7 @@ const SHOWN: usize = 200;
 /// What a frame of the page edits and asks for.
 struct Edit {
     limit_at: usize,
+    idle_at: usize,
     language_at: usize,
     page_language_at: usize,
     p: Prefs,
@@ -233,6 +255,7 @@ struct Edit {
     layout_at: usize,
     header_at: usize,
     clear: f32,
+    dim: f32,
     share: f32,
     home: String,
     colour: String,
@@ -243,6 +266,9 @@ struct Edit {
     open: Option<String>,
     remove: Option<(String, String)>,
     unblock: Option<String>,
+    /// a profile to open in a window of its own (`Some(None)`: the main one)
+    profile: Option<Option<String>>,
+    new_profile: String,
     update: bool,
     clear_history: bool,
 }
@@ -327,6 +353,85 @@ fn found<'a>(search: &'a mut String, hint: &'a str, rows: Vec<Node<'a, Edit>>, n
 }
 
 impl Web {
+    /// How the page of a new tab looks: what is on it, and what is behind.
+    fn new_tab_group(&self) -> Node<'static, Edit> {
+        use crate::newtab::{Ground, Shortcuts, Size, Tiles};
+        let n = &self.prefs.newtab;
+        let mut lines: Vec<Node<Edit>> = vec![
+            layout::switch_row("Show the name", |e: &mut Edit| &mut e.p.newtab.show_title),
+        ];
+        if n.show_title {
+            lines.push(layout::form_row("Name", layout::field("web-nt-title", None, "Memrium", |e: &mut Edit| &mut e.p.newtab.title)));
+        }
+        lines.push(layout::switch_row("Show the search box", |e: &mut Edit| &mut e.p.newtab.search));
+        lines.push(layout::switch_row("Show the time", |e: &mut Edit| &mut e.p.newtab.clock));
+        lines.push(layout::form_row("Shortcuts", layout::pick(&[(Shortcuts::Both, "Bookmarks and visited"), (Shortcuts::Visited, "Visited"), (Shortcuts::Bookmarks, "Bookmarks"), (Shortcuts::None, "None")], |e: &mut Edit| &mut e.p.newtab.shortcuts)));
+        if n.shortcuts != Shortcuts::None {
+            lines.push(layout::form_row("Rows", layout::pick(&[(1u32, "1"), (2, "2"), (3, "3"), (4, "4")], |e: &mut Edit| &mut e.p.newtab.rows)));
+            lines.push(layout::form_row("Look of a shortcut", layout::pick(&[(Tiles::Square, "App icon"), (Tiles::Round, "Round"), (Tiles::Card, "Card"), (Tiles::Bare, "Icon alone"), (Tiles::Preview, "Page preview")], |e: &mut Edit| &mut e.p.newtab.tiles)));
+            lines.push(layout::form_row("Size", layout::pick(&[(Size::Small, "Small"), (Size::Medium, "Medium"), (Size::Large, "Large")], |e: &mut Edit| &mut e.p.newtab.size)));
+        }
+        if n.tiles == Tiles::Preview {
+            lines.push(layout::switch_row("Icon pattern on cards without a picture", |e: &mut Edit| &mut e.p.newtab.pattern));
+            lines.push(layout::note("Previews are small pictures of the pages you look at, kept on this computer; clearing the history deletes them. They fill in as you visit sites."));
+        }
+        lines.push(layout::form_row("Background", layout::pick(&[(Ground::Default, "Usual"), (Ground::Colour, "Colour"), (Ground::Image, "Picture")], |e: &mut Edit| &mut e.p.newtab.ground)));
+        match n.ground {
+            Ground::Colour => lines.push(layout::form_row("Colour", layout::field("web-nt-colour", None, "#rrggbb", |e: &mut Edit| &mut e.p.newtab.colour))),
+            Ground::Image => {
+                lines.push(layout::form_row("Picture file", layout::field("web-nt-image", None, "/home/you/Pictures/wallpaper.jpg", |e: &mut Edit| &mut e.p.newtab.image)));
+                lines.push(layout::form_row("Darken", layout::slider_unit(0.0..=80.0, "%", |e: &mut Edit| &mut e.dim)));
+            }
+            Ground::Default => {}
+        }
+        group("New tab page", lines)
+    }
+
+    /// The browser's profiles: the main one and the named, which one this window is, and a name to make another.
+    fn profiles_group(&self) -> Node<'static, Edit> {
+        let here = crate::engine::profile_name().map(String::from);
+        let mut lines: Vec<Node<Edit>> = Vec::new();
+        let mut all: Vec<Option<String>> = vec![None];
+        all.extend(crate::engine::browser_profiles().into_iter().map(Some));
+        for name in all {
+            let label = name.clone().unwrap_or_else(|| chebrium::i18n::tr("Main").to_string());
+            let mut row = vec![layout::name(label).fill()];
+            if name == here {
+                row.push(layout::hint(chebrium::i18n::tr("this window").to_string()));
+            } else {
+                row.push(layout::button("Open", move |e: &mut Edit| e.profile = Some(name.clone())));
+            }
+            lines.push(layout::row(row));
+        }
+        lines.push(layout::form_row("New profile", layout::field("web-new-profile", None, "work", |e: &mut Edit| &mut e.new_profile)));
+        lines.push(layout::row(vec![layout::hint(String::new()).fill(), layout::button("Create and open", |e: &mut Edit| {
+            let name = e.new_profile.trim().to_string();
+            if crate::engine::valid_name(&name) {
+                e.profile = Some(Some(name));
+                e.new_profile.clear();
+            }
+        })]));
+        group("Profiles", lines)
+    }
+
+    /// A window of the browser on another profile: a program of its own, so nothing is shared with this one.
+    pub(crate) fn open_profile(&mut self, name: Option<&str>) {
+        let Ok(program) = std::env::current_exe() else { return };
+        let mut command = std::process::Command::new(program);
+        if let Some(name) = name.filter(|n| crate::engine::valid_name(n)) {
+            command.arg("--profile").arg(name);
+        }
+        match command.stdin(std::process::Stdio::null()).spawn() {
+            // (waited for in the background, so that it does not stay a zombie when it ends)
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(e) => eprintln!("memrium-web: the profile did not open: {e}"),
+        }
+    }
+
     /// The tab in front shows a page the browser draws itself.
     pub(crate) fn in_own_page(&self) -> bool {
         self.tabs.peek().is_some_and(|t| t.own.is_some())
@@ -372,6 +477,7 @@ impl Web {
         self.show_marks = *self.prefs.marks_bar_mut();
         self.zooms.set_usual(self.prefs.zoom);
         self.tabs.still = !self.prefs.moving_tabs;
+        self.tabs.page_colours = self.prefs.page_tabs && self.prefs.header == "page";
         self.tabs.panel = self.prefs.panel();
         // (told again on the next frame)
         self.marks_told = None;
@@ -448,9 +554,11 @@ impl Web {
             language_at: language_at(&prefs.language),
             page_language_at: page_language_at(&prefs.page_language),
             limit_at: limit_at(prefs.tab_memory),
+            idle_at: idle_at(prefs.tab_idle),
             layout_at: usize::from(prefs.compact()),
             header_at: prefs.header_at(),
             clear: prefs.glass_clear as f32,
+            dim: prefs.newtab.dim as f32,
             share: prefs.front_share as f32,
             home: self.settings.home.clone(),
             colour: prefs.header.clone(),
@@ -461,6 +569,8 @@ impl Web {
             open: None,
             remove: None,
             unblock: None,
+            profile: None,
+            new_profile: self.settings.new_profile.clone(),
             update: false,
             clear_history: false,
         };
@@ -481,12 +591,18 @@ impl Web {
                 let names: Vec<(usize, &str)> = SEARCHES.iter().enumerate().map(|(i, s)| (i, s.1)).collect();
                 body.push(group("Search", vec![layout::form_row("Search with", layout::pick(&names, |e: &mut Edit| &mut e.search_at))]));
                 let limits: Vec<(usize, &str)> = LIMITS.iter().enumerate().map(|(i, l)| (i, l.1)).collect();
-                body.push(group("Memory", vec![layout::form_row("A tab may take", layout::pick(&limits, |e: &mut Edit| &mut e.limit_at))]));
+                let idles: Vec<(usize, &str)> = IDLES.iter().enumerate().map(|(i, l)| (i, l.1)).collect();
+                body.push(group("Memory", vec![
+                    layout::form_row("A tab may take", layout::pick(&limits, |e: &mut Edit| &mut e.limit_at)),
+                    layout::form_row("Put a tab to sleep after it is left for", layout::pick(&idles, |e: &mut Edit| &mut e.idle_at)),
+                ]));
                 body.push(group("Start", vec![
                     layout::form_row("Home page", layout::field("web-home", None, "", |e: &mut Edit| &mut e.home)),
                     layout::switch_row("Bring back last tabs", |e: &mut Edit| &mut e.p.restore),
                     layout::switch_row("Each desktop has its own tabs", |e: &mut Edit| &mut e.p.tabs_per_desktop),
                 ]));
+                body.push(self.profiles_group());
+                body.push(layout::note("A profile keeps its own logins, history, bookmarks and tabs: nothing of one is seen by another. Each opens in a window of its own."));
                 body.push(group("Phone", vec![layout::switch_row("Sync with the paired phone", |e: &mut Edit| &mut e.sync), layout::hint(self.phones.status())]));
                 body.push(layout::note("Bookmarks, history and open tabs, over Memrium Link. The phone has a switch of its own."));
             }
@@ -496,6 +612,8 @@ impl Web {
                     layout::form_row("Layout", layout::pick(&layouts, |e: &mut Edit| &mut e.layout_at)),
                     layout::switch_row("Show the bookmarks bar", marks_of),
                     layout::switch_row("Tabs move smoothly", |e: &mut Edit| &mut e.p.moving_tabs),
+                    layout::switch_row("Accent from the page instead of the system's", |e: &mut Edit| &mut e.p.page_accent),
+                    layout::switch_row("Page icon as a pattern in the empty part of the tab row", |e: &mut Edit| &mut e.p.header_pattern),
                 ]));
                 let headers: Vec<(usize, &str)> = HEADERS.iter().map(|h| h.1).chain(["Own"]).enumerate().collect();
                 let mut colour = vec![layout::form_row("Colour", layout::pick(&headers, |e: &mut Edit| &mut e.header_at))];
@@ -503,12 +621,19 @@ impl Web {
                     colour.push(layout::form_row("Ready ones", swatches()));
                     colour.push(layout::form_row("Or type it", layout::field("web-header", None, "#rrggbb", |e: &mut Edit| &mut e.colour)));
                 }
+                if prefs.header != "default" {
+                    colour.push(layout::switch_row("Menus in the header's colours", |e: &mut Edit| &mut e.p.menu_follows));
+                }
+                if prefs.header == "page" {
+                    colour.push(layout::switch_row("Tabs behind in the colours of their pages", |e: &mut Edit| &mut e.p.page_tabs));
+                }
                 body.push(group("Header colour", colour));
                 let mut glass = vec![layout::switch_row("Header of liquid glass", |e: &mut Edit| &mut e.p.glass)];
                 if prefs.glass {
                     glass.push(layout::form_row("See-through", layout::slider_unit(10.0..=90.0, "%", |e: &mut Edit| &mut e.clear)));
                 }
                 body.push(group("Liquid glass", glass));
+                body.push(self.new_tab_group());
                 body.push(group("Buttons", vec![
                     layout::switch_row("Back and forward", |e: &mut Edit| &mut e.p.history_buttons),
                     layout::switch_row("Reload", |e: &mut Edit| &mut e.p.reload_button),
@@ -633,6 +758,9 @@ impl Web {
         if e.limit_at != limit_at(before.tab_memory) {
             e.p.tab_memory = LIMITS[e.limit_at].0;
         }
+        if e.idle_at != idle_at(before.tab_idle) {
+            e.p.tab_idle = IDLES[e.idle_at].0;
+        }
         if e.search_at != before.search_at() {
             e.p.search = SEARCHES[e.search_at].0.into();
         }
@@ -646,6 +774,9 @@ impl Web {
         }
         if e.clear != before.glass_clear as f32 {
             e.p.glass_clear = e.clear.round() as u32;
+        }
+        if e.dim != before.newtab.dim as f32 {
+            e.p.newtab.dim = e.dim.round() as u32;
         }
         if e.share != before.front_share as f32 {
             e.p.front_share = e.share.round() as u32;
@@ -676,6 +807,11 @@ impl Web {
         }
         if e.sync != self.phones.on {
             self.phones.switch(e.sync);
+            host.redraw = true;
+        }
+        self.settings.new_profile = e.new_profile.clone();
+        if let Some(name) = e.profile {
+            self.open_profile(name.as_deref());
             host.redraw = true;
         }
         if let Some(site) = e.unblock {

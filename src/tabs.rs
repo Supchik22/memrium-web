@@ -51,6 +51,10 @@ pub struct Tab {
     pub memory: u32,
     /// put to sleep for taking too much: it is loaded again only when asked
     pub heavy: bool,
+    /// since when the tab has not been the one in front (None: it is, or it has not been noticed yet)
+    pub idle_since: Option<std::time::Instant>,
+    /// the page makes sound now: it is not put to sleep for being left alone
+    pub audible: bool,
     /// the zoom the engine was told, percent (0: none yet)
     pub zoom: u32,
     /// the last picture of the page: shown at once when the tab is come back to
@@ -84,6 +88,8 @@ pub struct Tabs {
     room: [f32; 2],
     /// no moving
     pub still: bool,
+    /// the tabs behind the front one are painted in the colours their pages asked for
+    pub page_colours: bool,
     pub panel: Panel,
 }
 
@@ -120,7 +126,14 @@ struct Seat {
     x: f32,
     /// what is shown of a tab that was closed
     left: Option<(String, String)>,
+    /// a tab that came just now springs open (and a little over) until it has reached its width; its speed
+    born: bool,
+    speed: f32,
 }
+
+/// The spring a new tab opens on: how stiff, and how damped (below 1: it goes past).
+const SPRING_K: f32 = 380.0;
+const SPRING_DAMPING: f32 = 0.6;
 
 /// How fast a tab gets where it is going, per second.
 const PACE: f32 = 18.0;
@@ -186,6 +199,11 @@ impl Tabs {
         &mut self.list[self.at]
     }
 
+    /// Where the last tab drawn ends (0 before any is).
+    pub fn row_end(&self) -> f32 {
+        self.rects.iter().map(|(_, r)| r[0] + r[2]).fold(0.0, f32::max)
+    }
+
     pub fn peek(&self) -> Option<&Tab> {
         self.list.get(self.at)
     }
@@ -197,6 +215,10 @@ impl Tabs {
     /// Every desktop's tabs.
     pub fn all(&self) -> impl Iterator<Item = &Tab> {
         self.list.iter().chain(&self.away)
+    }
+
+    pub fn all_mut(&mut self) -> impl Iterator<Item = &mut Tab> {
+        self.list.iter_mut().chain(&mut self.away)
     }
 
     /// The row was changed wholesale: it is drawn afresh, nothing moving from where it stood.
@@ -282,7 +304,7 @@ impl Tabs {
         for t in &self.list {
             let seat = match before.iter().position(|s| s.id == t.id && s.left.is_none()) {
                 Some(i) => before.remove(i),
-                None => Seat { id: t.id, width: if first { wide(t.id) } else { 0.0 }, shift: 0.0, x: f32::NAN, left: None },
+                None => Seat { id: t.id, width: if first { wide(t.id) } else { 0.0 }, shift: 0.0, x: f32::NAN, left: None, born: !first, speed: 0.0 },
             };
             self.seats.push(seat);
         }
@@ -297,9 +319,26 @@ impl Tabs {
         let part = 1.0 - (-PACE * dt).exp();
         for s in &mut self.seats {
             let to = if s.left.is_some() { 0.0 } else { wide(s.id) };
-            s.width += (to - s.width) * if snap { 1.0 } else { part };
-            if (to - s.width).abs() < 0.6 {
-                s.width = to;
+            if snap {
+                (s.width, s.speed, s.born) = (to, 0.0, false);
+            } else if s.born {
+                // a spring that is a little loose: the tab opens past its width and settles, and the ones beside it give way
+                let (k, c) = (SPRING_K, 2.0 * SPRING_DAMPING * SPRING_K.sqrt());
+                let mut left = dt;
+                while left > 0.0 {
+                    let h = left.min(1.0 / 240.0);
+                    s.speed += (-k * (s.width - to) - c * s.speed) * h;
+                    s.width = (s.width + s.speed * h).max(0.0);
+                    left -= h;
+                }
+                if (to - s.width).abs() < 0.6 && s.speed.abs() < 12.0 {
+                    (s.width, s.speed, s.born) = (to, 0.0, false);
+                }
+            } else {
+                s.width += (to - s.width) * part;
+                if (to - s.width).abs() < 0.6 {
+                    s.width = to;
+                }
             }
         }
         self.seats.retain(|s| s.left.is_none() || s.width > 0.0);
@@ -491,7 +530,9 @@ impl Tabs {
         // (the held one last, over its neighbours)
         let mut order: Vec<usize> = (0..self.list.len()).collect();
         order.sort_by_key(|&i| held.is_some_and(|(id, _)| id == self.list[i].id));
+        let usual_ink = ink;
         for i in order {
+            ui.ink = usual_ink;
             let t = &self.list[i];
             let r = match held {
                 Some((id, x)) if id == t.id => [x, TOP, each, height],
@@ -509,6 +550,12 @@ impl Tabs {
             self.rects.push((t.id, r));
             let front = i == self.at;
             let hov = over == Some(i);
+            // (a tab behind may be in the colour its page asked for, and is written on to read on that)
+            let page_tint = t.theme.filter(|_| self.page_colours && !front).map(|p| p.map(|v| v as f32 / 255.0));
+            let page_tint = page_tint.map(|base| crate::look::apart(base, &[c.frame, c.bar], 0.1));
+            let ink = page_tint.map_or(usual_ink, |base| crate::look::tinted(base).1);
+            // (icons and buttons take the ink of the ui: for this tab it is the one that reads on its colour)
+            ui.ink = ink;
             if front && c.glass.is_some() {
                 // a piece of glass of its own, standing free over the toolbar
                 let pane = [r[0] + 2.0, r[1], (r[2] - 4.0).max(0.0), r[3] - 4.0];
@@ -521,15 +568,21 @@ impl Tabs {
                 ui.fill([r[0], r[1], r[2], r[3] + curve], curve, c.bar, 1.0);
                 ui.pop_clip();
                 self.flares.draw(ui, [r[0], r[2]], STRIP, curve, scale, c.bar);
+            } else if let Some(base) = page_tint {
+                // a tab behind, in the colour its page asked for (a little lighter under the pointer)
+                let base = crate::look::apart(base, &[c.frame, c.bar], 0.1);
+                let ground = if hov { [0, 1, 2].map(|k| base[k] + (if crate::look::light(base) { -0.06 } else { 0.08 })) } else { base };
+                ui.fill([r[0] + 3.0, r[1] + 1.0, r[2] - 6.0, r[3] - 6.0], ui.corner(8.0), ground, 1.0);
             } else {
                 widgets::list_row(ui, [r[0] + 3.0, r[1] + 1.0, r[2] - 6.0, r[3] - 6.0], ui.corner(8.0), 0x7ab0_0000 + t.id as u64, hov, false);
                 // a line between two tabs that have no shape of their own
                 let next = i + 1;
-                if !hov && next != self.at && over != Some(next) {
+                if !hov && next != self.at && over != Some(next) && !(self.page_colours && t.theme.is_some()) {
                     ui.fill([r[0] + r[2] - 0.5, r[1] + 8.0, 1.0, r[3] - 18.0], 0.5, ink, 0.22);
                 }
             }
-            // what is in a tab that is still growing stays inside it
+            // what is in a tab that is still growing stays inside it, and shows as it grows
+            let appear = (r[2] / each).clamp(0.0, 1.0).powi(2);
             ui.push_clip([r[0], r[1], r[2], r[3]]);
             let mid = r[1] + r[3] / 2.0 - 1.0;
             let narrow = r[2] < 62.0;
@@ -542,7 +595,7 @@ impl Tabs {
                     spinner(ui, [x, mid], self.turn, accent);
                     out.moving = true;
                 } else {
-                    icons.draw(ui, &t.uri, [x, mid], 16.0, if t.own == Some(Own::Settings) { "settings" } else { "globe" }, if front { 0.7 } else { 0.5 });
+                    icons.draw(ui, &t.uri, [x, mid], 16.0, if t.own == Some(Own::Settings) { "settings" } else { "globe" }, (if front { 0.7 } else { 0.5 }) * appear);
                 }
             }
             if !narrow {
@@ -550,7 +603,7 @@ impl Tabs {
                 let room = r[2] - if closable { 62.0 } else { 40.0 };
                 if room > 8.0 {
                     let name = fit(ui, &name, 13.0, false, room);
-                    ui.text_raw(r[0] + 32.0, mid + 4.6, &name, 13.0, false, ink, if front { 0.95 } else { 0.72 }, Align::Left);
+                    ui.text_raw(r[0] + 32.0, mid + 4.6, &name, 13.0, false, ink, (if front { 0.95 } else { 0.72 }) * appear, Align::Left);
                 }
             }
             if closable {
@@ -568,6 +621,7 @@ impl Tabs {
                 }
             }
         }
+        ui.ink = usual_ink;
         let plus = [end_of_row + 8.0, TOP + 2.0, 28.0, 28.0];
         let on_plus = ui.hit(plus);
         if round_button(ui, plus[0] + 14.0, plus[1] + 14.0, "plus", Round::ink(28.0).glyph(16.0)) {
@@ -581,6 +635,31 @@ impl Tabs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_tab_springs_open_a_little_past_its_width_and_settles() {
+        let mut t = Tabs::default();
+        t.add();
+        let wide = |_: u32| 200.0;
+        let dt = 1.0 / 60.0;
+        t.seat(&wide, dt, false);
+        t.add();
+        let (mut most, mut frames) = (0.0f32, 0);
+        loop {
+            t.seat(&wide, dt, false);
+            t.stand(0.0, &wide, dt, false);
+            let w = t.seats.last().unwrap().width;
+            most = most.max(w);
+            frames += 1;
+            if w == 200.0 || frames > 300 {
+                break;
+            }
+        }
+        assert!(most > 205.0 && most < 240.0, "it goes a little past: {most}");
+        assert!(frames > 8 && frames < 120, "it takes a moment and no more: {frames} frames");
+        assert_eq!(t.seats.last().unwrap().width, 200.0);
+        assert!(!t.seats.last().unwrap().born);
+    }
 
     #[test]
     fn a_dragged_tab_keeps_the_front() {

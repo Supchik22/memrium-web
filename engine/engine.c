@@ -374,6 +374,22 @@ static void show(Page *page)
     wpe_view_focus_in(page->view);
 }
 
+/* navigator.storage and the origin private file system (OPFS) are off in WPE; sites that keep their data in it (Venice,
+ * web editors, sqlite in the browser) refuse to run without them */
+static void enable_storage_features(WebKitSettings *settings)
+{
+    static const char *const wanted[] = { "StorageAPI", "StorageAPIEstimate", "FileSystem", "FileSystemWritableStream", "AccessHandle", NULL };
+    WebKitFeatureList *list = webkit_settings_get_all_features();
+    for (gsize i = 0; i < webkit_feature_list_get_length(list); i++) {
+        WebKitFeature *feature = webkit_feature_list_get(list, i);
+        const char *id = webkit_feature_get_identifier(feature);
+        for (int w = 0; id && wanted[w]; w++)
+            if (!strcmp(id, wanted[w]))
+                webkit_settings_set_feature_enabled(settings, feature, TRUE);
+    }
+    webkit_feature_list_unref(list);
+}
+
 static Page *add_page(int id, WebKitWebView *related);
 
 /* a script's alert, confirm or prompt, or "leave this page?": the script waits until the browser answers */
@@ -763,8 +779,33 @@ static void take_sites(const char *line)
     }
 }
 
+/* the page's big icon: "icon:URL" of an apple-touch-icon, else "manifest:URL" of the page's manifest, which the browser reads
+ * (WebKit loads favicons only; and a script's result cannot be a promise here) */
+static const char *const touch_icon_js =
+    "(()=>{const px=t=>parseInt(String(t||'').split(/[ x]/)[0])||0;let best='',bs=0;"
+    "for(const l of document.querySelectorAll('link[rel~=\"apple-touch-icon\"],link[rel~=\"apple-touch-icon-precomposed\"]')){"
+    "const s=px(l.sizes&&l.sizes[0])||152;if(l.href&&s>=bs){bs=s;best=l.href}}"
+    "if(best)return 'icon:'+best;const m=document.querySelector('link[rel=\"manifest\"]');"
+    "return m&&m.href?'manifest:'+m.href:''})()";
+
+static void touch_icon_found(GObject *source, GAsyncResult *result, gpointer id)
+{
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(source), result, NULL);
+    char *url = value && jsc_value_is_string(value) ? jsc_value_to_string(value) : NULL;
+    if (url && (g_str_has_prefix(url, "icon:http") || g_str_has_prefix(url, "manifest:http")) && !strpbrk(url, " \n\r"))
+        say("touchicon", GPOINTER_TO_INT(id), url);
+    g_free(url);
+    if (value)
+        g_object_unref(value);
+}
+
 static void load_changed(WebKitWebView *v, WebKitLoadEvent event, Page *page)
 {
+    if (event == WEBKIT_LOAD_FINISHED) {
+        const char *uri = webkit_web_view_get_uri(v);
+        if (uri && (g_str_has_prefix(uri, "https://") || g_str_has_prefix(uri, "http://")))
+            webkit_web_view_evaluate_javascript(v, touch_icon_js, -1, NULL, NULL, NULL, touch_icon_found, GINT_TO_POINTER(page->id));
+    }
     /* where it goes now may be a site left alone, or no longer one */
     if (event != WEBKIT_LOAD_FINISHED && allowed(page) != page->blocking)
         refill(page);
@@ -782,9 +823,22 @@ static void load_changed(WebKitWebView *v, WebKitLoadEvent event, Page *page)
 static gboolean decide_response(WebKitPolicyDecision *decision)
 {
     WebKitResponsePolicyDecision *r = WEBKIT_RESPONSE_POLICY_DECISION(decision);
-    SoupMessageHeaders *headers = webkit_uri_response_get_http_headers(webkit_response_policy_decision_get_response(r));
+    WebKitURIResponse *response = webkit_response_policy_decision_get_response(r);
+    SoupMessageHeaders *headers = webkit_uri_response_get_http_headers(response);
     const char *how = headers ? soup_message_headers_get_one(headers, "Content-Disposition") : NULL;
-    if (webkit_response_policy_decision_is_mime_type_supported(r) && !(how && !g_ascii_strncasecmp(how, "attachment", 10)))
+    int attachment = how && !g_ascii_strncasecmp(how, "attachment", 10);
+    int supported = webkit_response_policy_decision_is_mime_type_supported(r);
+    if (supported && !attachment)
+        return FALSE;
+    const char *mime = webkit_uri_response_get_mime_type(response);
+    /* a page the server sent as a page is shown, whatever WebKit says of its type: only a server that says "attachment"
+     * makes a file of it (YouTube's front page was once kept as "download (5)") */
+    int main_page = webkit_response_policy_decision_is_main_frame_main_resource(r);
+    /* (a service worker may hand the page over with no type at all: that is a page as well, WebKit finds out which) */
+    int page = (mime && (!g_ascii_strncasecmp(mime, "text/html", 9) || !g_ascii_strncasecmp(mime, "application/xhtml+xml", 21))) || (main_page && (!mime || !*mime));
+    fprintf(stderr, "engine: response to download? %s type=%s supported=%d attachment=%d main=%d -> %s\n", webkit_uri_response_get_uri(response), mime ? mime : "-", supported, attachment,
+        main_page, page && !attachment ? "shown" : "download");
+    if (page && !attachment)
         return FALSE;
     webkit_policy_decision_download(decision);
     return TRUE;
@@ -1403,6 +1457,7 @@ static Page *add_page(int id, WebKitWebView *related)
     equip(page);
     /* a text file or an old page that names no encoding is nearly always this one today */
     webkit_settings_set_default_charset(webkit_web_view_get_settings(page->web), "UTF-8");
+    enable_storage_features(webkit_web_view_get_settings(page->web));
     take_over_views(page->view);
     g_signal_connect(page->view, "buffer-rendered", G_CALLBACK(rendered), page);
     g_signal_connect(page->web, "notify", G_CALLBACK(changed), page);

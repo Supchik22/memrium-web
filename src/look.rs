@@ -41,7 +41,7 @@ pub fn colors(ui: &Ui<'_>) -> Colors {
         Some(c) => ui.style_colour(c).0,
         None => Tonal::new(ui.accent, ui.dark).surface,
     };
-    let frame = if ui.dark { mix(bar, [0.0; 3], 0.4) } else { mix(bar, ui.ink, 0.12) };
+    let frame = if ui.dark { mix(bar, [0.0; 3], 0.25) } else { mix(bar, ui.ink, 0.12) };
     Colors { frame, frame_alpha: 0.92, bar, glass: None }
 }
 
@@ -53,11 +53,86 @@ pub fn light(c: [f32; 3]) -> bool {
     0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2] > 0.6
 }
 
+fn luma(c: [f32; 3]) -> f32 {
+    0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
+}
+
+/// `base` moved toward white (on a dark ground) or black (on a light one) until it differs in lightness from every colour
+/// in `from` by at least `least`: a tab in its page's colour that would melt into the bar or the tab in front stands out.
+pub fn apart(base: [f32; 3], from: &[[f32; 3]], least: f32) -> [f32; 3] {
+    let up = from.iter().map(|c| luma(*c)).sum::<f32>() / from.len().max(1) as f32 <= luma(base) + 0.02 || !light(from[0]);
+    let target = if up { [1.0; 3] } else { [0.0; 3] };
+    for step in 0..=14 {
+        let c = mix(base, target, step as f32 * 0.035);
+        if from.iter().all(|f| (luma(c) - luma(*f)).abs() >= least) {
+            return c;
+        }
+    }
+    mix(base, target, 0.5)
+}
+
+/// Writing follows the ground it is on, not the theme's light or dark: where the window's colour (a style file may fix it)
+/// is dark in a light theme, or the other way, the ink and the kind of controls are those of the ground.
+pub fn follow_ground(ui: &mut Ui<'_>, ground: [f32; 3]) {
+    let dark = !light(ground);
+    if dark != ui.dark {
+        ui.dark = dark;
+        ui.ink = if dark { [0.96, 0.96, 0.97] } else { [0.09, 0.09, 0.11] };
+    }
+}
+
 /// The colours of a header painted `base`, and the colour of what is written on it.
 pub fn tinted(base: [f32; 3]) -> (Colors, [f32; 3]) {
     let bright = light(base);
     let ink = if bright { [0.09, 0.09, 0.11] } else { [0.96, 0.96, 0.97] };
-    (Colors { frame: mix(base, [0.0; 3], if bright { 0.1 } else { 0.28 }), frame_alpha: 0.96, bar: base, glass: None }, ink)
+    let frame = mix(base, [0.0; 3], if bright { 0.1 } else { 0.28 });
+    // (a page colour near black leaves no room to go darker for the strip: the front tab and the bar are lifted instead)
+    let gap = luma(base) - luma(frame);
+    let bar = if gap < 0.1 {
+        let l = luma(base);
+        mix(base, [1.0; 3], ((0.1 - gap) / (1.0 - l)).clamp(0.0, 0.3))
+    } else {
+        base
+    };
+    (Colors { frame, frame_alpha: 0.96, bar, glass: None }, ink)
+}
+
+/// The ground and ink of a menu for a header painted `base`: its hue, but quiet enough to read on. A bright or loud colour
+/// gives a pale sheet with dark writing, a dark one a deeper sheet with light writing; the colour itself would be a wall.
+/// Returns (ground, ink, ground is dark).
+pub fn menu_ground(base: [f32; 3]) -> ([f32; 3], [f32; 3], bool) {
+    let l = luma(base);
+    if l >= 0.45 {
+        (mix(base, [1.0; 3], 0.88), [0.1, 0.1, 0.12], false)
+    } else {
+        (mix(base, [0.0; 3], ((l - 0.1) * 2.2).clamp(0.0, 0.6)), [0.96, 0.96, 0.97], true)
+    }
+}
+
+/// The accent a page gives: the hue of `rgb`, made full enough to be an accent (a page colour may be near white or black).
+/// `None` for a colour with no hue to take (grey).
+pub fn accent_of(rgb: [f32; 3]) -> Option<[f32; 3]> {
+    let (hi, lo) = (rgb[0].max(rgb[1]).max(rgb[2]), rgb[0].min(rgb[1]).min(rgb[2]));
+    let d = hi - lo;
+    let l = (hi + lo) / 2.0;
+    let s = if d < 1e-4 { 0.0 } else { d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-4) };
+    if s < 0.3 || d < 0.12 {
+        return None;
+    }
+    let hue = if hi == rgb[0] { ((rgb[1] - rgb[2]) / d).rem_euclid(6.0) } else if hi == rgb[1] { (rgb[2] - rgb[0]) / d + 2.0 } else { (rgb[0] - rgb[1]) / d + 4.0 };
+    let (s, l) = (s.max(0.6).min(0.9), 0.52);
+    let c = (1.0 - (2.0 * l - 1.0f32).abs()) * s;
+    let x = c * (1.0 - (hue % 2.0 - 1.0).abs());
+    let (r, g, b) = match hue as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c / 2.0;
+    Some([r + m, g + m, b + m])
 }
 
 /// `#rrggbb` (the `#` may be left out).

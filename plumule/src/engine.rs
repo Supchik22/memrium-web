@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 
 const SLOT_BYTES: u64 = 40 * 1024 * 1024;
@@ -30,6 +30,8 @@ pub enum Said {
     Closed(u32),
     /// the site's icon: premultiplied BGRA
     Icon { tab: u32, w: u32, h: u32, data: Vec<u8> },
+    /// where the page's big icon is (an apple-touch-icon or one of its manifest's): the browser fetches it
+    TouchIcon(u32, String),
     /// a page put this on the clipboard
     Copy(String),
     /// the text of the page in front, asked for
@@ -186,6 +188,7 @@ pub fn parse(line: &str) -> Option<Said> {
         }
         "gone" => Said::Gone(tab),
         "dmabuf" => Said::Dmabuf { tab, buffer: n.next()??.try_into().ok()? },
+        "touchicon" => Said::TouchIcon(tab, rest.trim().to_string()),
         "icon" => {
             let mut part = rest.splitn(3, ' ');
             let (w, h): (u32, u32) = (part.next()?.parse().ok()?, part.next()?.parse().ok()?);
@@ -203,9 +206,73 @@ fn home(var: &str, fallback: &str) -> PathBuf {
     std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(fallback))
 }
 
-/// Where cookies, the history, bookmarks and the open tabs are kept.
+/// Where an engine keeps what a page leaves: cookies, the local storage and the cache. Two profiles share nothing, so a
+/// page in one never meets the logins of another. The browser's own is [`Profile::browser`]; a program that shows pieces
+/// of the web (a widget, a wallpaper) has one of its own ([`Profile::of`]) or a throw-away one ([`Profile::temporary`]),
+/// and never the browser's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub data: PathBuf,
+    pub cache: PathBuf,
+    /// made for one engine and deleted with it
+    temporary: bool,
+}
+
+/// A profile's name is a plain word: it becomes a folder.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 40 && name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+}
+
+static BROWSER_PROFILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// The profile of this program's browser, named (`None`: the main one), before anything asks for [`data_dir`]; once.
+pub fn use_profile(name: Option<&str>) {
+    let _ = BROWSER_PROFILE.set(name.filter(|n| valid_name(n)).map(String::from));
+}
+
+/// The name of the browser's profile in this program (`None`: the main one).
+pub fn profile_name() -> Option<&'static str> {
+    BROWSER_PROFILE.get().and_then(|n| n.as_deref())
+}
+
+impl Profile {
+    /// The browser's: the main one, or the one picked by [`use_profile`].
+    pub fn browser() -> Profile {
+        let data = home("XDG_DATA_HOME", ".local/share");
+        let cache = home("XDG_CACHE_HOME", ".cache");
+        match profile_name() {
+            None => Profile { data: data.join("memrium/web"), cache: cache.join("memrium/web"), temporary: false },
+            Some(n) => Profile { data: data.join("memrium/web-profiles").join(n), cache: cache.join("memrium/web-profiles").join(n), temporary: false },
+        }
+    }
+
+    /// One for a program of the desktop, kept between runs: `name` tells whose it is (`widget-web`).
+    pub fn of(name: &str) -> Profile {
+        let name = if valid_name(name) { name } else { "other" };
+        Profile { data: home("XDG_DATA_HOME", ".local/share").join("memrium/plumule").join(name), cache: home("XDG_CACHE_HOME", ".cache").join("memrium/plumule").join(name), temporary: false }
+    }
+
+    /// One that is deleted when the engine is: nothing of the page is left.
+    pub fn temporary() -> Profile {
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!("memrium-plumule-{}-{}", std::process::id(), COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        Profile { data: dir.join("data"), cache: dir.join("cache"), temporary: true }
+    }
+}
+
+/// The profiles of the browser that exist: the main one (`None`) and the named ones.
+pub fn browser_profiles() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(home("XDG_DATA_HOME", ".local/share").join("memrium/web-profiles"))
+        .map(|d| d.flatten().filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().into_string().ok()).filter(|n| valid_name(n)).collect())
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// Where cookies, the history, bookmarks and the open tabs of the browser are kept (its profile's).
 pub fn data_dir() -> PathBuf {
-    home("XDG_DATA_HOME", ".local/share").join("memrium/web")
+    Profile::browser().data
 }
 
 /// Where the engine is: `MEMRIUM_WEB_ENGINE`, next to this program, or where `web/nix/engine.nix` is built to.
@@ -269,20 +336,26 @@ pub struct Engine {
     frames_path: PathBuf,
     frames: Option<File>,
     pip_frames: Option<File>,
+    profile: Profile,
     pub said: Receiver<Said>,
 }
 
 impl Engine {
+    /// The browser's engine: its profile is [`Profile::browser`].
     pub fn start(waker: Waker) -> Result<Engine, String> {
+        Engine::start_in(waker, Profile::browser())
+    }
+
+    /// An engine whose pages keep what they leave in `profile`.
+    pub fn start_in(waker: Waker, profile: Profile) -> Result<Engine, String> {
         let program = find().ok_or("The engine is not built: nix-build web/nix/engine.nix -o ~/.local/share/memrium/web-engine")?;
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).ok_or("no XDG_RUNTIME_DIR")?;
         let frames_path = runtime.join(format!("memrium-web-{}.frames", std::process::id()));
-        let data = data_dir();
-        let cache = home("XDG_CACHE_HOME", ".cache").join("memrium/web");
+        let (data, cache) = (profile.data.clone(), profile.cache.clone());
         for d in [&data, &cache] {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
-        let mut command = Command::new(program);
+        let mut command = chebrium::sleep::helper_command(&program, "plumule");
         command.arg(&frames_path).arg(data).arg(cache).stdin(Stdio::piped()).stdout(Stdio::piped());
         if let Some(card) = quiet_card().filter(|_| std::env::var_os("WPE_DRM_DEVICE").is_none()) {
             command.env("WPE_DRM_DEVICE", card);
@@ -322,7 +395,12 @@ impl Engine {
             let _ = tx.send(Said::Ended);
             waker.wake();
         });
-        Ok(Engine { child, to, frames_path, frames: None, pip_frames: None, said })
+        Ok(Engine { child, to, frames_path, frames: None, pip_frames: None, profile, said })
+    }
+
+    /// The engine's process number.
+    pub fn pid(&self) -> i32 {
+        self.child.id() as i32
     }
 
     pub fn tell(&mut self, line: std::fmt::Arguments<'_>) {
@@ -372,12 +450,31 @@ impl Drop for Engine {
         let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.frames_path);
         let _ = std::fs::remove_file(format!("{}.pip", self.frames_path.display()));
+        if self.profile.temporary {
+            // (the folder above `data` and `cache` is the profile's own)
+            if let Some(dir) = self.profile.data.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profiles_have_their_own_places_and_a_name_is_a_plain_word() {
+        assert!(valid_name("work") && valid_name("my-2_x"));
+        assert!(!valid_name("") && !valid_name("../x") && !valid_name("a b") && !valid_name("a/b"));
+        let (a, b) = (Profile::of("widget-web"), Profile::of("../escape"));
+        assert!(a.data.ends_with("memrium/plumule/widget-web"));
+        assert!(b.data.ends_with("memrium/plumule/other"));
+        assert_ne!(Profile::browser().data, a.data);
+        let (t1, t2) = (Profile::temporary(), Profile::temporary());
+        assert_ne!(t1.data, t2.data);
+        assert!(t1.temporary);
+    }
 
     #[test]
     fn lines_are_read() {
@@ -394,6 +491,7 @@ mod tests {
         assert_eq!(parse("found 1 12"), Some(Said::Found(1, 12)));
         assert_eq!(parse("icon 1 1 1 0a0b0cff"), Some(Said::Icon { tab: 1, w: 1, h: 1, data: vec![10, 11, 12, 255] }));
         assert_eq!(parse("icon 1 2 1 0a0b0cff"), None);
+        assert_eq!(parse("touchicon 3 https://a.org/i.png"), Some(Said::TouchIcon(3, "https://a.org/i.png".into())));
         let text = "a \\n b\nc\r\n ";
         assert_eq!(parse(&format!("copy 1 {}", escape(text))), Some(Said::Copy(text.into())));
     }
