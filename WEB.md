@@ -262,10 +262,17 @@ Chosen over waiting for LibWebRTC in WPE 2.56 (~March 2027), building the unfini
 - Agreed 2027-01-01: a thin C++ layer for those interfaces, the protocols in Rust (`str0m`) behind a C ABI, not
   written by us. Encoding and decoding with GStreamer.
 - Incremental build: `web/nix/dev-build.sh` (in `~/Data/wpe-build`).
-- **Data channel works (2027-01-01)**: two peers on one page in the engine built by `dev-build.sh` + `dev-engine.sh`
-  (loopback). WebKit's changes are `web/nix/patches/webrtc-str0m.patch`, the backend `web/rtc/webkit/`. Missing:
-  `wpewebkit.nix` cannot build it yet (no patch applied there, no Rust library), so a clean nix-build fails; media,
-  statistics, `connectionState`, `.local` candidates; `label` only for a channel made by the other side.
+- **Data channels, sound and video work (2027-01-01)** between two peers on one page, in the engine and in the
+  browser: `dev-build.sh` + `dev-engine.sh`, then `dev-run.sh` starts the browser with it. Sound is Opus, video VP8
+  (GStreamer in `web/rtc/webkit/Str0mAudio.cpp`, str0m carries the frames, PLI asks for keyframes). Also
+  `addTrack`, `addTransceiver`, `replaceTrack`, connection states, renegotiation. Tried with a WebAudio tone and a
+  canvas, **not** with a microphone or camera, and on no real site. WebKit's changes:
+  `web/nix/patches/webrtc-str0m.patch`.
+  Missing: echo cancelling, bandwidth estimation (video at a fixed 1.5 Mbit/s), STUN/TURN, simulcast, screen
+  sharing, statistics (empty), VP9/H264/AV1, `removeTrack`, `.local` candidates; a disabled video track freezes the
+  other side's picture instead of turning it black. A full clean nix-build of WebKit has not been run.
+- **Network for trying** (`MEMRIUM_WEB_SHARE_NET=1`, set by `dev-run.sh`, off otherwise): the web processes keep the
+  host's network. The sandbox otherwise stays. To be replaced by sockets from the network process.
 - **The web process has no network** (bubblewrap `--unshare-net`). Chosen way (2027-01-01): the sandbox stays; the
   network process lists the addresses, binds the UDP sockets and hands them over as file descriptors (a socket keeps the
   network it was made in), `str0m` takes them as it takes its own now. A page's process that was taken over could send

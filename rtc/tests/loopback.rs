@@ -1,4 +1,4 @@
-//! Two peers on this computer: offer, answer, a data channel, a message each way.
+//! Two peers on this computer: offer, answer, a data channel, a message each way; a sound track, a frame each way.
 
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
@@ -73,4 +73,69 @@ fn candidates_are_told_and_a_channel_closes() {
     wait(&from_a, |n| matches!(n, Notice::ChannelOpen { .. }).then_some(()));
     a.close_channel(channel);
     wait(&from_b, |n| matches!(n, Notice::ChannelClosed { .. }).then_some(()));
+}
+
+#[test]
+fn sound_both_ways() {
+    let (a, from_a) = peer();
+    let (b, from_b) = peer();
+    let ours = a.audio_track(Some("talk")).unwrap();
+    let offer = a.offer().unwrap();
+    let mid = a.track_mid(ours).unwrap();
+    assert!(offer.contains(&format!("a=mid:{mid}")) && offer.contains("a=msid:talk"), "{offer}");
+    assert!(offer.contains("m=audio") && offer.contains("opus/48000"), "{offer}");
+    a.answer(&b.accept(&offer).unwrap()).unwrap();
+    assert_eq!(b.track_mid(0).unwrap(), mid);
+    // (told when the connection is up, not when the offer is taken)
+    let theirs = wait(&from_b, |n| match n {
+        Notice::Track { track } => Some(track),
+        _ => None,
+    });
+
+    // (str0m takes the bytes as they are: they need not be real Opus here)
+    // frames go until both have heard one: those written before a side is connected are dropped
+    let heard = |notices: &Receiver<Notice>| {
+        notices.try_iter().find_map(|n| match n {
+            Notice::Frame { track, time, data } => Some((track, time, data)),
+            _ => None,
+        })
+    };
+    let (mut at_a, mut at_b) = (None, None);
+    for i in 0..500u64 {
+        a.write(ours, i * 960, &[0x78, i as u8]);
+        b.write(theirs, i * 960, &[0x78, i as u8]);
+        std::thread::sleep(Duration::from_millis(20));
+        at_a = at_a.or_else(|| heard(&from_a));
+        at_b = at_b.or_else(|| heard(&from_b));
+        if at_a.is_some() && at_b.is_some() {
+            break;
+        }
+    }
+    let (track, time, data) = at_b.expect("b heard nothing");
+    assert_eq!((track, time % 960, data[0]), (theirs, 0, 0x78));
+    assert_eq!(at_a.expect("a heard nothing").0, ours);
+}
+
+#[test]
+fn pictures_arrive_and_a_keyframe_is_asked_for() {
+    let (a, from_a) = peer();
+    let (b, from_b) = peer();
+    let ours = a.video_track(None).unwrap();
+    let offer = a.offer().unwrap();
+    assert!(offer.contains("m=video") && offer.contains("VP8/90000"), "{offer}");
+    a.answer(&b.accept(&offer).unwrap()).unwrap();
+    // (a keyframe's first bytes; larger than one datagram)
+    let mut picture = vec![0x10, 0x02, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00];
+    picture.resize(5000, 7);
+    let (mut arrived, mut asked) = (false, false);
+    for i in 0..500u64 {
+        a.write(ours, i * 3000, &picture);
+        std::thread::sleep(Duration::from_millis(20));
+        arrived |= from_b.try_iter().any(|n| matches!(&n, Notice::Frame { data, .. } if *data == picture));
+        asked |= from_a.try_iter().any(|n| n == Notice::KeyframeWanted { track: ours });
+        if arrived && asked {
+            break;
+        }
+    }
+    assert!(arrived && asked, "arrived {arrived}, asked {asked}");
 }

@@ -12,6 +12,9 @@ pub const DATA: c_int = 3;
 pub const CHANNEL_CLOSED: c_int = 4;
 pub const FAILED: c_int = 5;
 pub const CANDIDATE: c_int = 6;
+pub const TRACK: c_int = 7;
+pub const FRAME: c_int = 8;
+pub const KEYFRAME_WANTED: c_int = 9;
 
 type Callback = extern "C" fn(user: *mut c_void, kind: c_int, channel: u32, binary: c_int, data: *const u8, len: usize);
 
@@ -39,8 +42,16 @@ pub unsafe extern "C" fn memrium_rtc_new(loopback: c_int, callback: Callback, us
             Notice::ChannelClosed { channel } => (CHANNEL_CLOSED, *channel, false, &[][..]),
             Notice::Failed(why) => (FAILED, 0, false, why.as_bytes()),
             Notice::Candidate(c) => (CANDIDATE, 0, false, c.as_bytes()),
+            Notice::Track { track } => (TRACK, *track, false, &[][..]),
+            Notice::Frame { track, data, .. } => (FRAME, *track, false, &data[..]),
+            Notice::KeyframeWanted { track } => (KEYFRAME_WANTED, *track, false, &[][..]),
         };
-        callback(user.get(), kind, channel, binary as c_int, data.as_ptr(), data.len());
+        // a frame has its time (the low 31 bits) where a channel message says whether it is binary
+        let binary = match &notice {
+            Notice::Frame { time, .. } => (*time & 0x7fff_ffff) as c_int,
+            _ => binary as c_int,
+        };
+        callback(user.get(), kind, channel, binary, data.as_ptr(), data.len());
     });
     peer.map_or(ptr::null_mut(), |p| Box::into_raw(Box::new(p)))
 }
@@ -121,6 +132,44 @@ pub unsafe extern "C" fn memrium_rtc_channel_close(peer: *const Peer, channel: u
 pub unsafe extern "C" fn memrium_rtc_send(peer: *const Peer, channel: u32, binary: c_int, data: *const u8, len: usize) {
     let data = if len == 0 { &[][..] } else { std::slice::from_raw_parts(data, len) };
     (*peer).send(channel, binary != 0, data);
+}
+
+/// A sound track to send, its number or -1. `stream` may be null.
+///
+/// # Safety
+/// As [`memrium_rtc_accept`].
+#[no_mangle]
+pub unsafe extern "C" fn memrium_rtc_audio(peer: *const Peer, stream: *const c_char) -> c_int {
+    let stream = (!stream.is_null()).then(|| str_of(stream));
+    (*peer).audio_track(stream).map_or(-1, |n| n as c_int)
+}
+
+/// As [`memrium_rtc_audio`], for pictures.
+///
+/// # Safety
+/// As [`memrium_rtc_accept`].
+#[no_mangle]
+pub unsafe extern "C" fn memrium_rtc_video(peer: *const Peer, stream: *const c_char) -> c_int {
+    let stream = (!stream.is_null()).then(|| str_of(stream));
+    (*peer).video_track(stream).map_or(-1, |n| n as c_int)
+}
+
+/// The track's mid, or null. Free it with [`memrium_rtc_string_free`].
+///
+/// # Safety
+/// As [`memrium_rtc_accept`].
+#[no_mangle]
+pub unsafe extern "C" fn memrium_rtc_track_mid(peer: *const Peer, track: u32) -> *mut c_char {
+    string((*peer).track_mid(track))
+}
+
+/// # Safety
+/// `peer` is alive; `data` holds `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn memrium_rtc_write(peer: *const Peer, track: u32, time: u64, data: *const u8, len: usize) {
+    if len != 0 {
+        (*peer).write(track, time, std::slice::from_raw_parts(data, len));
+    }
 }
 
 /// # Safety

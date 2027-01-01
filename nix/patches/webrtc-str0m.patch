@@ -15,7 +15,7 @@ The backend files are web/rtc/webkit; MEMRIUM_RTC_DIR and MEMRIUM_RTC_LIB say wh
      SET_AND_EXPOSE_TO_BUILD(USE_LIBWEBRTC FALSE)
 --- a/Source/WebCore/Modules/mediastream/PeerConnectionBackend.cpp
 +++ b/Source/WebCore/Modules/mediastream/PeerConnectionBackend.cpp
-@@ -88,12 +88,7 @@
+@@ -88,23 +88,23 @@
  
  #else
  
@@ -27,11 +27,67 @@ The backend files are web/rtc/webkit; MEMRIUM_RTC_DIR and MEMRIUM_RTC_LIB say wh
 -CreatePeerConnectionBackend PeerConnectionBackend::create = createNoPeerConnectionBackend;
 +// Memrium: `create` is defined by our backend (web/rtc/webkit/Str0mPeerConnectionBackend.cpp)
  
- std::optional<RTCRtpCapabilities> PeerConnectionBackend::receiverCapabilities(ScriptExecutionContext&, const String&)
+-std::optional<RTCRtpCapabilities> PeerConnectionBackend::receiverCapabilities(ScriptExecutionContext&, const String&)
++// Memrium: as with the other backends, from the page's provider
++std::optional<RTCRtpCapabilities> PeerConnectionBackend::receiverCapabilities(ScriptExecutionContext& context, const String& kind)
  {
+-    ASSERT_NOT_REACHED();
+-    return { };
++    RefPtr page = downcast<Document>(context).page();
++    if (!page)
++        return { };
++    return page->webRTCProvider().receiverCapabilities(kind);
+ }
+ 
+-std::optional<RTCRtpCapabilities> PeerConnectionBackend::senderCapabilities(ScriptExecutionContext&, const String&)
++std::optional<RTCRtpCapabilities> PeerConnectionBackend::senderCapabilities(ScriptExecutionContext& context, const String& kind)
+ {
+-    ASSERT_NOT_REACHED();
+-    return { };
++    RefPtr page = downcast<Document>(context).page();
++    if (!page)
++        return { };
++    return page->webRTCProvider().senderCapabilities(kind);
+ }
+ #endif // USE(LIBWEBRTC) || USE(GSTREAMER_WEBRTC)
+ 
+--- a/Source/WebCore/platform/mediastream/WebRTCProvider.cpp
++++ b/Source/WebCore/platform/mediastream/WebRTCProvider.cpp
+@@ -131,14 +131,27 @@
+ 
+ #if ENABLE(WEB_RTC)
+ 
+-std::optional<RTCRtpCapabilities> WebRTCProvider::receiverCapabilities(const String&)
++// Memrium: what our backend carries (web/rtc): Opus and VP8
++static std::optional<RTCRtpCapabilities> memriumCapabilities(const String& kind)
+ {
+-    return { };
++    RTCRtpCapabilities capabilities;
++    if (kind == "audio"_s)
++        capabilities.codecs.append({ "audio/opus"_s, 48000, 2, "minptime=10;useinbandfec=1"_s });
++    else if (kind == "video"_s)
++        capabilities.codecs.append({ "video/VP8"_s, 90000, { }, { } });
++    else
++        return { };
++    return capabilities;
+ }
+ 
+-std::optional<RTCRtpCapabilities> WebRTCProvider::senderCapabilities(const String&)
++std::optional<RTCRtpCapabilities> WebRTCProvider::receiverCapabilities(const String& kind)
+ {
+-    return { };
++    return memriumCapabilities(kind);
++}
++
++std::optional<RTCRtpCapabilities> WebRTCProvider::senderCapabilities(const String& kind)
++{
++    return memriumCapabilities(kind);
+ }
+ 
+ std::optional<RTCRtpCodec> WebRTCProvider::codecCapability(const ContentType& contentType, const std::optional<RTCRtpCapabilities>& capabilities)
 --- a/Source/WebCore/PlatformWPE.cmake
 +++ b/Source/WebCore/PlatformWPE.cmake
-@@ -180,3 +180,17 @@
+@@ -180,3 +180,18 @@
  list(APPEND WebCore_PRIVATE_DEFINITIONS
       BITMAP_TEXTURE_POOL_MAX_SIZE_IN_MB=80
  )
@@ -40,6 +96,7 @@ The backend files are web/rtc/webkit; MEMRIUM_RTC_DIR and MEMRIUM_RTC_LIB say wh
 +# static library (cargo build --release there).
 +if (ENABLE_WEB_RTC)
 +    list(APPEND WebCore_SOURCES
++        ${MEMRIUM_RTC_DIR}/webkit/Str0mAudio.cpp
 +        ${MEMRIUM_RTC_DIR}/webkit/Str0mConnection.cpp
 +        ${MEMRIUM_RTC_DIR}/webkit/Str0mPeerConnectionBackend.cpp
 +    )
@@ -49,6 +106,20 @@ The backend files are web/rtc/webkit; MEMRIUM_RTC_DIR and MEMRIUM_RTC_LIB say wh
 +    )
 +    list(APPEND WebCore_LIBRARIES ${MEMRIUM_RTC_LIB})
 +endif ()
+--- a/Source/WebKit/UIProcess/Launcher/glib/BubblewrapLauncher.cpp
++++ b/Source/WebKit/UIProcess/Launcher/glib/BubblewrapLauncher.cpp
+@@ -731,6 +731,11 @@
+     if (remoteInspectorEnabled())
+         return false;
+ 
++    // Memrium, for trying calls until the network process gives the web process its sockets (web/WEB.md): web
++    // processes keep the host's network. Off unless asked for: a page that takes over its process then has it too.
++    if (processType == ProcessLauncher::ProcessType::Web && g_getenv("MEMRIUM_WEB_SHARE_NET"))
++        return false;
++
+     // xdg-dbus-proxy needs access to host abstract sockets to connect to the a11y bus. Secure
+     // host services must not use abstract sockets.
+     if (processType == ProcessLauncher::ProcessType::DBusProxy)
 --- a/Source/WebKit/WebProcess/Storage/RemoteWorkerLibWebRTCProvider.h
 +++ b/Source/WebKit/WebProcess/Storage/RemoteWorkerLibWebRTCProvider.h
 @@ -35,7 +35,8 @@

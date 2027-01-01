@@ -19,6 +19,9 @@ enum {
     MEMRIUM_RTC_CHANNEL_CLOSED,
     MEMRIUM_RTC_FAILED,         /* data: why */
     MEMRIUM_RTC_CANDIDATE,      /* data: one of our addresses, as SDP says it */
+    MEMRIUM_RTC_TRACK,          /* the other side has a track; channel: its number */
+    MEMRIUM_RTC_FRAME,          /* data: one Opus or VP8 frame; channel: the track; binary: its time, low 31 bits */
+    MEMRIUM_RTC_KEYFRAME_WANTED, /* channel: the track our next picture on has to be a keyframe */
 };
 
 typedef void (*MemriumRtcCallback)(void *user, int kind, uint32_t channel, int binary, const uint8_t *data, size_t len);
@@ -42,6 +45,15 @@ int memrium_rtc_channel(const MemriumRtc *peer, const char *label, const char *p
                         int max_retransmits, int id);
 void memrium_rtc_channel_close(const MemriumRtc *peer, uint32_t channel);
 void memrium_rtc_send(const MemriumRtc *peer, uint32_t channel, int binary, const uint8_t *data, size_t len);
+
+/* a sound track to send, its number or -1; it is in the next offer. stream: the page's stream name, or null */
+int memrium_rtc_audio(const MemriumRtc *peer, const char *stream);
+/* the same for pictures */
+int memrium_rtc_video(const MemriumRtc *peer, const char *stream);
+/* the track's mid, or null: known once it is in an offer (ours) or an offer is taken (theirs) */
+char *memrium_rtc_track_mid(const MemriumRtc *peer, uint32_t track);
+/* one Opus frame (time at 48 kHz) or VP8 frame (at 90 kHz), as the track is */
+void memrium_rtc_write(const MemriumRtc *peer, uint32_t track, uint64_t time, const uint8_t *data, size_t len);
 
 #ifdef __cplusplus
 }

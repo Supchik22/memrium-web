@@ -66,6 +66,13 @@ Str0mConnection::Str0mConnection(Str0mConnectionClient& client)
 
 void Str0mConnection::close()
 {
+    // (the encoders write to the library from their own threads)
+    for (auto& outgoing : m_outgoing.values())
+        outgoing->stop();
+    for (auto& incoming : m_incoming.values())
+        incoming->end();
+    for (auto& incoming : m_pictures.values())
+        incoming->end();
     // joins the library's thread: nothing is said after this
     if (auto* rtc = std::exchange(m_rtc, nullptr))
         memrium_rtc_free(rtc);
@@ -119,6 +126,16 @@ void Str0mConnection::handle(int kind, uint32_t number, bool binary, Vector<uint
         if (channel)
             channel->closed();
         break;
+    case MEMRIUM_RTC_FRAME:
+        if (auto iterator = m_incoming.find(number); iterator != m_incoming.end())
+            iterator->value->push(data.span());
+        if (auto iterator = m_pictures.find(number); iterator != m_pictures.end())
+            iterator->value->push(data.span());
+        break;
+    case MEMRIUM_RTC_KEYFRAME_WANTED:
+        if (auto iterator = m_outgoing.find(number); iterator != m_outgoing.end())
+            iterator->value->keyframe();
+        break;
     }
 }
 
@@ -149,6 +166,67 @@ bool Str0mConnection::answer(const String& answer)
 bool Str0mConnection::addCandidate(const String& candidate)
 {
     return m_rtc && memrium_rtc_candidate(m_rtc, candidate.utf8().data());
+}
+
+std::optional<uint32_t> Str0mConnection::addTrack(bool video, const String& stream)
+{
+    if (!m_rtc)
+        return std::nullopt;
+    auto name = stream.utf8();
+    const char* of = stream.isEmpty() ? nullptr : name.data();
+    int number = video ? memrium_rtc_video(m_rtc, of) : memrium_rtc_audio(m_rtc, of);
+    if (number < 0)
+        return std::nullopt;
+    return number;
+}
+
+String Str0mConnection::trackMid(uint32_t number)
+{
+    return m_rtc ? taken(memrium_rtc_track_mid(m_rtc, number)) : String();
+}
+
+// those with a mid; the library numbers them from 0, and ours not yet offered have none
+Vector<std::pair<uint32_t, String>> Str0mConnection::tracks()
+{
+    Vector<std::pair<uint32_t, String>> found;
+    for (uint32_t number = 0, missing = 0; missing < 16; ++number) {
+        auto mid = trackMid(number);
+        if (mid.isNull())
+            ++missing;
+        else
+            found.append({ number, WTF::move(mid) });
+    }
+    return found;
+}
+
+Str0mOutgoing& Str0mConnection::outgoing(uint32_t number, bool video)
+{
+    return m_outgoing.ensure(number, [&]() -> Ref<Str0mOutgoing> {
+        auto sink = [this, number](uint64_t time, std::span<const uint8_t> frame) {
+            // stopped, and its thread joined, before m_rtc goes
+            if (m_rtc)
+                memrium_rtc_write(m_rtc, number, time, frame.data(), frame.size());
+        };
+        if (video)
+            return Str0mOutgoingVideo::create(WTF::move(sink));
+        return Str0mOutgoingAudio::create(WTF::move(sink));
+    }).iterator->value.get();
+}
+
+void Str0mConnection::stopOutgoing(uint32_t number)
+{
+    if (auto iterator = m_outgoing.find(number); iterator != m_outgoing.end())
+        iterator->value->stop();
+}
+
+void Str0mConnection::setIncoming(uint32_t number, Ref<Str0mIncomingAudio>&& source)
+{
+    m_incoming.set(number, WTF::move(source));
+}
+
+void Str0mConnection::setIncoming(uint32_t number, Ref<Str0mIncomingVideo>&& source)
+{
+    m_pictures.set(number, WTF::move(source));
 }
 
 RefPtr<Str0mChannel> Str0mConnection::createChannel(const String& label, const RTCDataChannelInit& init)

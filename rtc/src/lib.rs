@@ -1,5 +1,7 @@
 //! One [`Peer`] is one `RTCPeerConnection`: a thread that owns the str0m state, a UDP socket for every local address
-//! and a thread reading each. str0m does no I/O of its own. No STUN or TURN yet (host candidates only), no media.
+//! and a thread reading each. str0m does no I/O of its own. No STUN or TURN yet (host candidates only).
+//! Sound goes through as Opus frames and pictures as VP8 ones: encoding and decoding are the caller's (GStreamer in
+//! WebKit).
 
 pub mod ffi;
 
@@ -14,6 +16,8 @@ use std::time::{Duration, Instant};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::channel::ChannelId;
 pub use str0m::channel::{ChannelConfig, Reliability};
+use str0m::format::Codec;
+use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
@@ -25,6 +29,12 @@ pub enum Notice {
     ChannelOpen { channel: u32, label: String },
     Data { channel: u32, binary: bool, data: Vec<u8> },
     ChannelClosed { channel: u32 },
+    /// The other side's description has a track; [`Peer::write`] on it sends ours back.
+    Track { track: u32 },
+    /// One Opus or VP8 frame; `time` is its place in the stream, at 48 kHz for sound and 90 kHz for pictures.
+    Frame { track: u32, time: u64, data: Vec<u8> },
+    /// The other side cannot go on decoding our pictures: the next one has to be a keyframe.
+    KeyframeWanted { track: u32 },
     /// An address of ours, told once our description is made (it is in the description too).
     Candidate(String),
     /// The connection is over for good (an error in the protocol).
@@ -42,6 +52,9 @@ enum Command {
     Channel(ChannelConfig, Reply<u32>),
     CloseChannel(u32),
     Send { channel: u32, binary: bool, data: Vec<u8> },
+    Track(MediaKind, Option<String>, Reply<u32>),
+    TrackMid(u32, Reply<String>),
+    Frame { track: u32, time: u64, data: Vec<u8> },
     Close,
 }
 
@@ -69,7 +82,7 @@ impl Peer {
         if sockets.is_empty() {
             return Err("no network address to connect from".into());
         }
-        let state = State { candidates, rtc, sockets, notify: Box::new(notify), channels: Vec::new(), waiting: Vec::new(), pending: None, offered: None, negotiated: false };
+        let state = State { candidates, rtc, sockets, notify: Box::new(notify), channels: Vec::new(), waiting: Vec::new(), tracks: Vec::new(), new_tracks: Vec::new(), streams: Vec::new(), kinds: Vec::new(), seen: Vec::new(), pending: None, offered: None, negotiated: false };
         let thread = thread::spawn(move || {
             state.run(inbox);
             stop.store(true, Ordering::Relaxed);
@@ -83,7 +96,7 @@ impl Peer {
         answer.recv().map_err(|_| "the connection is closed".to_string())?
     }
 
-    /// The offer (SDP) for the channels asked for so far. At least one is needed (there is no media yet).
+    /// The offer (SDP) for the channels and tracks asked for so far; at least one is needed.
     pub fn offer(&self) -> Result<String, String> {
         self.ask(Command::Offer)
     }
@@ -117,6 +130,28 @@ impl Peer {
 
     pub fn send(&self, channel: u32, binary: bool, data: &[u8]) {
         let _ = self.commands.send(Command::Send { channel, binary, data: data.to_vec() });
+    }
+
+    /// A sound track to send (and hear back on). It is in the next offer. `stream`: the name of the page's stream it
+    /// belongs to, told to the other side.
+    pub fn audio_track(&self, stream: Option<&str>) -> Result<u32, String> {
+        self.ask(|r| Command::Track(MediaKind::Audio, stream.map(Into::into), r))
+    }
+
+    /// As [`Peer::audio_track`], for pictures.
+    pub fn video_track(&self, stream: Option<&str>) -> Result<u32, String> {
+        self.ask(|r| Command::Track(MediaKind::Video, stream.map(Into::into), r))
+    }
+
+    /// The track's `mid` in the descriptions: known once it is in an offer, or for the tracks of an offer taken.
+    pub fn track_mid(&self, track: u32) -> Result<String, String> {
+        self.ask(|r| Command::TrackMid(track, r))
+    }
+
+    /// One Opus or VP8 frame, as the track is; `time` at 48 kHz for sound (a 20 ms frame is 960 after the one
+    /// before), at 90 kHz for pictures. Dropped while the track is not agreed or the connection not made.
+    pub fn write(&self, track: u32, time: u64, data: &[u8]) {
+        let _ = self.commands.send(Command::Frame { track, time, data: data.to_vec() });
     }
 }
 
@@ -170,6 +205,16 @@ struct State {
     channels: Vec<Option<ChannelId>>,
     /// Channels asked for before the first offer, with their numbers.
     waiting: Vec<(u32, ChannelConfig)>,
+    /// Our track number is the index; `None` until it is in an offer.
+    tracks: Vec<Option<Mid>>,
+    /// Tracks of ours not yet agreed on.
+    new_tracks: Vec<u32>,
+    /// The stream names of our tracks, by number.
+    streams: Vec<Option<String>>,
+    /// The kinds of our tracks not yet offered.
+    kinds: Vec<MediaKind>,
+    /// Video tracks a first picture has come on.
+    seen: Vec<Mid>,
     /// Ours, not yet told.
     candidates: Vec<String>,
     pending: Option<SdpPendingOffer>,
@@ -221,19 +266,23 @@ impl State {
             Command::Offer(reply) => {
                 let offer = self.offer();
                 let made = offer.is_ok();
-                drop(reply.send(offer));
+                // (before the answer: whoever waits for it then has them queued ahead of what it does next)
                 if made {
                     self.tell_candidates();
                 }
+                drop(reply.send(offer));
             }
             Command::Accept(offer, reply) => {
                 let answer = SdpOffer::from_sdp_string(&offer).map_err(text).and_then(|o| self.rtc.sdp_api().accept_offer(o).map_err(text));
                 let made = answer.is_ok();
+                if made {
+                    self.tracks_of(&offer);
+                }
                 self.negotiated |= made;
-                drop(reply.send(answer.map(|a| a.to_sdp_string())));
                 if made {
                     self.tell_candidates();
                 }
+                drop(reply.send(answer.map(|a| a.to_sdp_string())));
             }
             Command::Answer(answer, reply) => drop(reply.send(self.answer(&answer))),
             Command::Candidate(candidate, reply) => {
@@ -267,6 +316,21 @@ impl State {
                     open.write(binary, &data).map_err(text)?;
                 }
             }
+            Command::Track(kind, stream, reply) => {
+                let number = self.tracks.len() as u32;
+                self.tracks.push(None);
+                self.streams.push(stream);
+                self.kinds.resize(number as usize, MediaKind::Audio);
+                self.kinds.push(kind);
+                self.new_tracks.push(number);
+                self.offered = None;
+                drop(reply.send(Ok(number)));
+            }
+            Command::TrackMid(track, reply) => {
+                let mid = self.tracks.get(track as usize).copied().flatten();
+                drop(reply.send(mid.map(|m| m.to_string()).ok_or("no such track yet".into())));
+            }
+            Command::Frame { track, time, data } => self.write(track, time, data)?,
             Command::Close => {}
         }
         Ok(())
@@ -280,7 +344,12 @@ impl State {
         for (number, config) in &self.waiting {
             self.channels[*number as usize] = Some(change.add_channel_with_config(config.clone()));
         }
-        let (offer, pending) = change.apply().ok_or("nothing to offer: make a channel first")?;
+        for number in &self.new_tracks {
+            let stream = self.streams[*number as usize].clone();
+            let track = stream.is_some().then(|| format!("track{number}"));
+            self.tracks[*number as usize] = Some(change.add_media(self.kinds[*number as usize], Direction::SendRecv, stream, track, None));
+        }
+        let (offer, pending) = change.apply().ok_or("nothing to offer: make a channel or a track first")?;
         self.pending = Some(pending);
         let offer = offer.to_sdp_string();
         self.offered = Some(offer.clone());
@@ -294,7 +363,37 @@ impl State {
         self.negotiated = true;
         self.offered = None;
         self.waiting.clear();
+        self.new_tracks.clear();
         Ok(())
+    }
+
+    /// Numbers for the tracks of the other side's offer, at once: str0m tells of them only when connected.
+    fn tracks_of(&mut self, offer: &str) {
+        let mut media = false;
+        for line in offer.lines() {
+            let line = line.trim_end();
+            if line.starts_with("m=") {
+                media = line.starts_with("m=audio ") || line.starts_with("m=video ");
+            } else if let Some(mid) = line.strip_prefix("a=mid:").filter(|_| media) {
+                let mid = Mid::from(mid);
+                if !self.tracks.contains(&Some(mid)) {
+                    self.tracks.push(Some(mid));
+                    self.streams.push(None);
+                }
+            }
+        }
+    }
+
+    fn write(&mut self, track: u32, time: u64, data: Vec<u8>) -> Result<(), String> {
+        let Some(mid) = self.tracks.get(track as usize).copied().flatten() else { return Ok(()) };
+        let Some(writer) = self.rtc.writer(mid) else { return Ok(()) };
+        let found = writer.payload_params().find_map(|p| match p.spec().codec {
+            Codec::Opus => Some((p.pt(), Frequency::FORTY_EIGHT_KHZ)),
+            Codec::Vp8 => Some((p.pt(), Frequency::NINETY_KHZ)),
+            _ => None,
+        });
+        let Some((pt, rate)) = found else { return Ok(()) };
+        writer.write(pt, Instant::now(), MediaTime::new(time, rate), data).map_err(text)
     }
 
     fn tell_candidates(&mut self) {
@@ -318,6 +417,32 @@ impl State {
             Event::ChannelOpen(id, label) => Notice::ChannelOpen { channel: self.number(id), label },
             Event::ChannelData(d) => Notice::Data { channel: self.number(d.id), binary: d.binary, data: d.data },
             Event::ChannelClose(id) => Notice::ChannelClosed { channel: self.number(id) },
+            Event::MediaAdded(m) if !self.tracks.contains(&Some(m.mid)) => {
+                self.tracks.push(Some(m.mid));
+                self.streams.push(None);
+                Notice::Track { track: self.tracks.len() as u32 - 1 }
+            }
+            // (already numbered when the offer was taken: still told, once)
+            Event::MediaAdded(m) => {
+                let Some(track) = self.tracks.iter().position(|t| *t == Some(m.mid)) else { return };
+                Notice::Track { track: track as u32 }
+            }
+            Event::MediaData(d) if matches!(d.params.spec().codec, Codec::Opus | Codec::Vp8) => {
+                let Some(track) = self.tracks.iter().position(|t| *t == Some(d.mid)) else { return };
+                // pictures build on the ones before: after a gap, and at the start, a whole one is asked for
+                if d.params.spec().codec == Codec::Vp8 && (!d.contiguous || !self.seen.contains(&d.mid)) {
+                    self.seen.push(d.mid);
+                    self.seen.dedup();
+                    if let Some(mut writer) = self.rtc.writer(d.mid) {
+                        let _ = writer.request_keyframe(d.rid, KeyframeRequestKind::Pli);
+                    }
+                }
+                Notice::Frame { track: track as u32, time: d.time.numer(), data: d.data.to_vec() }
+            }
+            Event::KeyframeRequest(r) => {
+                let Some(track) = self.tracks.iter().position(|t| *t == Some(r.mid)) else { return };
+                Notice::KeyframeWanted { track: track as u32 }
+            }
             _ => return,
         };
         (self.notify)(notice);

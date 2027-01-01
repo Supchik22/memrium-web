@@ -6,6 +6,7 @@
 
 #include "RTCDataChannelHandler.h"
 #include "RTCDataChannelHandlerClient.h"
+#include "Str0mAudio.h"
 #include <memrium_rtc.h>
 #include <wtf/AbstractRefCountedAndCanMakeWeakPtr.h>
 #include <wtf/HashMap.h>
@@ -74,6 +75,15 @@ public:
     void send(Str0mChannel&, bool binary, std::span<const uint8_t>);
     void closeChannel(Str0mChannel&);
 
+    // sound tracks, by the library's numbers; the sender and receiver are kept here to be stopped before the library
+    std::optional<uint32_t> addTrack(bool video, const String& stream);
+    String trackMid(uint32_t);
+    Vector<std::pair<uint32_t, String>> tracks();
+    Str0mOutgoing& outgoing(uint32_t, bool video);
+    void stopOutgoing(uint32_t);
+    void setIncoming(uint32_t, Ref<Str0mIncomingAudio>&&);
+    void setIncoming(uint32_t, Ref<Str0mIncomingVideo>&&);
+
 private:
     explicit Str0mConnection(Str0mConnectionClient&);
     static void said(void* user, int kind, uint32_t channel, int binary, const uint8_t* data, size_t length);
@@ -82,6 +92,9 @@ private:
     MemriumRtc* m_rtc { nullptr };
     WeakPtr<Str0mConnectionClient> m_client;
     HashMap<uint32_t, Ref<Str0mChannel>, DefaultHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>> m_channels;
+    HashMap<uint32_t, Ref<Str0mOutgoing>, DefaultHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>> m_outgoing;
+    HashMap<uint32_t, Ref<Str0mIncomingAudio>, DefaultHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>> m_incoming;
+    HashMap<uint32_t, Ref<Str0mIncomingVideo>, DefaultHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>> m_pictures;
 };
 
 class Str0mDataChannelHandler final : public RTCDataChannelHandler {

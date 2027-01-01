@@ -1,12 +1,18 @@
-// WebKit's RTCPeerConnection on memrium-web-rtc (str0m). Data channels only: no media, no statistics, loopback only.
+// WebKit's RTCPeerConnection on memrium-web-rtc (str0m). Data channels, sound and VP8 pictures; statistics are empty; host candidates only.
 #include "config.h"
 
 #if ENABLE(WEB_RTC)
 
+#include "Document.h"
 #include "Exception.h"
+#include "JSDOMMapLike.h"
+#include "JSRTCStatsReport.h"
 #include "ExceptionCode.h"
 #include "JSDOMPromiseDeferred.h"
 #include "MediaEndpointConfiguration.h"
+#include "MediaStream.h"
+#include "MediaStreamPrivate.h"
+#include "MediaStreamTrack.h"
 #include "PeerConnectionBackend.h"
 #include "RTCAnswerOptions.h"
 #include "RTCDataChannelHandler.h"
@@ -14,9 +20,23 @@
 #include "RTCIceCandidateFields.h"
 #include "RTCOfferOptions.h"
 #include "RTCPeerConnection.h"
+#include "RTCDTMFSenderBackend.h"
+#include "RTCDtlsTransportBackend.h"
+#include "RTCRtpCodec.h"
+#include "RTCRtpReceiver.h"
+#include "RTCRtpReceiverBackend.h"
+#include "RTCRtpSendParameters.h"
+#include "RTCRtpSender.h"
+#include "RTCRtpSenderBackend.h"
+#include "RTCRtpTransceiver.h"
+#include "RTCRtpTransceiverBackend.h"
+#include "RTCRtpTransformBackend.h"
 #include "RTCSctpTransportBackend.h"
 #include "RTCSessionDescription.h"
+#include "RTCStatsReport.h"
+#include "RTCRtpTransceiverDirection.h"
 #include "Str0mConnection.h"
+#include "Str0mTransports.h"
 #include <wtf/MainThread.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/StringToIntegerConversion.h>
@@ -82,12 +102,119 @@ std::optional<RTCIceCandidateFields> parseIceCandidateSDP(const String& sdp)
     return fields;
 }
 
+// encoded transforms are not offered; WebKit asks for an object all the same
+class Str0mTransformBackend final : public RTCRtpTransformBackend {
+public:
+    static Ref<RTCRtpTransformBackend> create(Side side, bool video) { return adoptRef(*new Str0mTransformBackend(side, video)); }
+
+private:
+    Str0mTransformBackend(Side side, bool video)
+        : m_side(side)
+        , m_video(video)
+    {
+    }
+
+    void setTransformableFrameCallback(Callback&&) final { }
+    void clearTransformableFrameCallback() final { }
+    void processTransformedFrame(RTCRtpTransformableFrame&) final { }
+    MediaType mediaType() const final { return m_video ? MediaType::Video : MediaType::Audio; }
+    Side side() const final { return m_side; }
+    bool requestKeyFrame(const String&) final { return false; }
+
+    Side m_side;
+    bool m_video;
+};
+
+class Str0mSenderBackend final : public RTCRtpSenderBackend, public RefCounted<Str0mSenderBackend> {
+public:
+    static Ref<Str0mSenderBackend> create(Str0mConnection& connection, Str0mTransportState& transport, uint32_t number, bool video) { return adoptRef(*new Str0mSenderBackend(connection, transport, number, video)); }
+
+    void ref() const final { RefCounted::ref(); }
+    void deref() const final { RefCounted::deref(); }
+
+private:
+    Str0mSenderBackend(Str0mConnection& connection, Str0mTransportState& transport, uint32_t number, bool video)
+        : m_connection(connection)
+        , m_transport(transport)
+        , m_number(number)
+        , m_video(video)
+    {
+    }
+
+    bool replaceTrack(RTCRtpSender&, MediaStreamTrack* track) final
+    {
+        if (!m_connection->isOpen())
+            return false;
+        m_connection->outgoing(m_number, m_video).setTrack(track ? RefPtr { &track->privateTrack() } : nullptr);
+        return true;
+    }
+    RTCRtpSendParameters getParameters() const final { return { }; }
+    void setParameters(const RTCRtpSendParameters&, DOMPromiseDeferred<void>&& promise) final { promise.reject(ExceptionCode::NotSupportedError); }
+    std::unique_ptr<RTCDTMFSenderBackend> createDTMFBackend() final { return nullptr; }
+    Ref<RTCRtpTransformBackend> rtcRtpTransformBackend() final { return Str0mTransformBackend::create(RTCRtpTransformBackend::Side::Sender, m_video); }
+    void setMediaStreamIds(const FixedVector<String>&) final { }
+    std::unique_ptr<RTCDtlsTransportBackend> dtlsTransportBackend() final { return makeUnique<Str0mDtlsBackend>(m_transport.get()); }
+
+    const Ref<Str0mConnection> m_connection;
+    const Ref<Str0mTransportState> m_transport;
+    const uint32_t m_number;
+    const bool m_video;
+};
+
+class Str0mReceiverBackend final : public RTCRtpReceiverBackend {
+    WTF_MAKE_TZONE_ALLOCATED_INLINE(Str0mReceiverBackend);
+public:
+    Str0mReceiverBackend(Str0mTransportState& transport, bool video)
+        : m_transport(transport)
+        , m_video(video)
+    {
+    }
+
+private:
+    Ref<RTCRtpTransformBackend> rtcRtpTransformBackend() final { return Str0mTransformBackend::create(RTCRtpTransformBackend::Side::Receiver, m_video); }
+    std::unique_ptr<RTCDtlsTransportBackend> dtlsTransportBackend() final { return makeUnique<Str0mDtlsBackend>(m_transport.get()); }
+
+    const Ref<Str0mTransportState> m_transport;
+    const bool m_video;
+};
+
+class Str0mTransceiverBackend final : public RTCRtpTransceiverBackend {
+    WTF_MAKE_TZONE_ALLOCATED_INLINE(Str0mTransceiverBackend);
+public:
+    Str0mTransceiverBackend(Str0mConnection& connection, uint32_t number)
+        : m_connection(connection)
+        , m_number(number)
+    {
+    }
+
+    uint32_t number() const { return m_number; }
+    void wanted(RTCRtpTransceiverDirection direction) { m_direction = direction; }
+    void setCurrent(RTCRtpTransceiverDirection direction) { m_current = direction; }
+
+private:
+    RTCRtpTransceiverDirection direction() const final { return m_direction; }
+    std::optional<RTCRtpTransceiverDirection> currentDirection() const final { return m_current; }
+    // (kept for the page to read; the library sends and receives on every track)
+    void setDirection(RTCRtpTransceiverDirection direction) final { m_direction = direction; }
+    String mid() final { return m_connection->trackMid(m_number); }
+    void stop() final { m_connection->stopOutgoing(m_number); m_stopped = true; }
+    bool stopped() const final { return m_stopped; }
+    ExceptionOr<void> setCodecPreferences(const Vector<RTCRtpCodec>&) final { return { }; }
+
+    const Ref<Str0mConnection> m_connection;
+    const uint32_t m_number;
+    RTCRtpTransceiverDirection m_direction { RTCRtpTransceiverDirection::Sendrecv };
+    std::optional<RTCRtpTransceiverDirection> m_current;
+    bool m_stopped { false };
+};
+
 class Str0mPeerConnectionBackend final : public PeerConnectionBackend, public Str0mConnectionClient {
     WTF_MAKE_TZONE_ALLOCATED(Str0mPeerConnectionBackend);
 public:
     explicit Str0mPeerConnectionBackend(RTCPeerConnection& connection)
         : PeerConnectionBackend(connection)
         , m_connection(Str0mConnection::create(*this))
+        , m_transport(Str0mTransportState::create())
     {
     }
 
@@ -98,11 +225,153 @@ public:
     void deref() const final { PeerConnectionBackend::deref(); }
 
 private:
+    // a sender with its receiver, for the library's track `number`
+    RTCRtpTransceiver* newTransceiver(uint32_t number, bool video, RefPtr<MediaStreamTrack>&& sent)
+    {
+        Ref connection = m_peerConnection.get();
+        RefPtr context = connection->scriptExecutionContext();
+        if (!context)
+            return nullptr;
+        auto& document = downcast<Document>(*context);
+
+        RefPtr<RealtimeMediaSource> incoming;
+        if (video) {
+            auto source = Str0mIncomingVideo::create(createVersion4UUIDString());
+            m_connection->setIncoming(number, source.copyRef());
+            incoming = WTF::move(source);
+        } else {
+            auto source = Str0mIncomingAudio::create(createVersion4UUIDString());
+            m_connection->setIncoming(number, source.copyRef());
+            incoming = WTF::move(source);
+        }
+        // (until its first frame arrives)
+        incoming->setMuted(true);
+        Ref heard = MediaStreamTrack::create(document, MediaStreamTrackPrivate::create(document.logger(), incoming.releaseNonNull(), createVersion4UUIDString()));
+        Ref receiver = RTCRtpReceiver::create(*this, WTF::move(heard), makeUniqueRef<Str0mReceiverBackend>(m_transport.get(), video));
+
+        Ref senderBackend = Str0mSenderBackend::create(m_connection.get(), m_transport.get(), number, video);
+        RefPtr<RTCRtpSender> sender;
+        if (sent) {
+            m_connection->outgoing(number, video).setTrack(RefPtr { &sent->privateTrack() });
+            sender = RTCRtpSender::create(connection.get(), sent.releaseNonNull(), WTF::move(senderBackend));
+        } else
+            sender = RTCRtpSender::create(connection.get(), video ? "video"_s : "audio"_s, WTF::move(senderBackend));
+
+        Ref transceiver = RTCRtpTransceiver::create(sender.releaseNonNull(), WTF::move(receiver), makeUniqueRef<Str0mTransceiverBackend>(m_connection.get(), number));
+        auto* added = transceiver.ptr();
+        connection->addInternalTransceiver(WTF::move(transceiver));
+        return added;
+    }
+
+    ExceptionOr<Ref<RTCRtpSender>> addTrack(MediaStreamTrack& track, FixedVector<String>&& streamIds) final
+    {
+        // a track the other side's offer brought and that sends nothing of ours yet takes it
+        Ref connection = m_peerConnection.get();
+        for (auto& transceiver : connection->currentTransceivers()) {
+            Ref sender = transceiver->sender();
+            if (transceiver->stopped() || sender->track() || sender->trackKind() != track.kind())
+                continue;
+            m_connection->outgoing(static_cast<Str0mTransceiverBackend&>(transceiver->backend()).number(), track.kind() == "video"_s).setTrack(RefPtr { &track.privateTrack() });
+            sender->setTrack(Ref { track });
+            needsNegotiation();
+            return Ref { sender };
+        }
+
+        bool video = track.kind() == "video"_s;
+        auto number = m_connection->addTrack(video, streamIds.isEmpty() ? String() : streamIds[0]);
+        RefPtr<RTCRtpTransceiver> transceiver = number ? newTransceiver(*number, video, RefPtr { &track }) : nullptr;
+        if (!transceiver)
+            return Exception { ExceptionCode::InvalidStateError, "The connection is closed"_s };
+        needsNegotiation();
+        return Ref { transceiver->sender() };
+    }
+
+    // The tracks of the other side's description: a transceiver for each new one, and what the page is told
+    // of them (WebKit fires the `track` events from this).
+    TransceiverStates remoteTracks(const String& sdp)
+    {
+        struct Section {
+            String mid;
+            bool sends { true };
+            bool video { false };
+            String stream;
+        };
+        Vector<Section> sections;
+        bool media = false;
+        for (auto line : sdp.split('\n')) {
+            line = line.trim(isASCIIWhitespace<char16_t>);
+            if (line.startsWith("m="_s)) {
+                media = line.startsWith("m=audio "_s) || line.startsWith("m=video "_s);
+                if (media) {
+                    sections.append({ });
+                    sections.last().video = line.startsWith("m=video "_s);
+                }
+            } else if (!media)
+                continue;
+            else if (line.startsWith("a=mid:"_s))
+                sections.last().mid = line.substring(6);
+            else if (line == "a=recvonly"_s || line == "a=inactive"_s)
+                sections.last().sends = false;
+            else if (line.startsWith("a=msid:"_s)) {
+                auto name = line.substring(7).split(' ');
+                if (!name.isEmpty() && name[0] != "-"_s)
+                    sections.last().stream = name[0];
+            }
+        }
+
+        Ref connection = m_peerConnection.get();
+        auto known = m_connection->tracks();
+        TransceiverStates states;
+        for (auto& section : sections) {
+            auto track = known.findIf([&](auto& item) { return item.second == section.mid; });
+            if (track == notFound)
+                continue;
+            uint32_t number = known[track].first;
+            RefPtr<RTCRtpTransceiver> transceiver;
+            for (auto& existing : connection->currentTransceivers()) {
+                if (static_cast<Str0mTransceiverBackend&>(existing->backend()).number() == number)
+                    transceiver = existing.ptr();
+            }
+            if (!transceiver)
+                transceiver = newTransceiver(number, section.video, nullptr);
+            if (!transceiver)
+                continue;
+
+            auto direction = section.sends ? RTCRtpTransceiverDirection::Sendrecv : RTCRtpTransceiverDirection::Sendonly;
+            static_cast<Str0mTransceiverBackend&>(transceiver->backend()).setCurrent(direction);
+            Vector<Ref<MediaStream>> streams;
+            if (!section.stream.isNull()) {
+                if (RefPtr stream = streamNamed(section.stream))
+                    streams.append(stream.releaseNonNull());
+            }
+            std::optional<RTCRtpTransceiverDirection> fired;
+            if (section.sends)
+                fired = RTCRtpTransceiverDirection::Recvonly;
+            states.append({ section.mid, WTF::move(streams), fired });
+        }
+        return states;
+    }
+
+    RefPtr<MediaStream> streamNamed(const String& name)
+    {
+        if (auto found = m_streams.find(name); found != m_streams.end())
+            return found->value.copyRef();
+        RefPtr context = Ref { m_peerConnection.get() }->scriptExecutionContext();
+        if (!context)
+            return nullptr;
+        auto& document = downcast<Document>(*context);
+        Ref stream = MediaStream::create(document, MediaStreamPrivate::create(document.logger(), { }, String { name }), MediaStream::AllowEventTracks::Yes);
+        m_streams.add(name, stream.copyRef());
+        return stream;
+    }
+
     std::unique_ptr<RTCDataChannelHandler> createDataChannelHandler(const String& label, const RTCDataChannelInit& init) final
     {
         RefPtr channel = m_connection->createChannel(label, init);
         if (!channel)
             return nullptr;
+        if (!std::exchange(m_hasChannel, true))
+            needsNegotiation();
         return makeUnique<Str0mDataChannelHandler>(m_connection.get(), *channel);
     }
 
@@ -112,7 +381,9 @@ private:
     }
 
     void candidate(String&& candidate) final { m_candidates.append(WTF::move(candidate)); }
-    void connected(bool) final { }
+    void connected(bool up) final { m_transport->set(up ? Str0mTransportState::State::Connected : Str0mTransportState::State::Disconnected); }
+
+    void needsNegotiation() { markAsNeedingNegotiation(++m_wanted); }
 
     void close() final { m_connection->close(); }
     void doStop() final { m_connection->close(); }
@@ -121,10 +392,9 @@ private:
     {
         auto offer = m_connection->offer();
         if (offer.isNull()) {
-            createOfferFailed(Exception { ExceptionCode::OperationError, "Only data channels so far: make one first"_s });
+            createOfferFailed(Exception { ExceptionCode::OperationError, "Nothing to offer: add a track or a data channel first"_s });
             return;
         }
-        m_lastOffer = offer;
         createOfferSucceeded(WTF::move(offer));
     }
 
@@ -146,11 +416,16 @@ private:
         case RTCSdpType::Offer:
             if (sdp.isEmpty())
                 sdp = m_connection->offer();
+            // nothing new since the last one: str0m makes no offer then, the last still says how things are
+            if (sdp.isNull())
+                sdp = m_lastOffer;
             if (sdp.isNull()) {
                 setLocalDescriptionFailed(Exception { ExceptionCode::OperationError, "No offer could be made"_s });
                 return;
             }
             m_pendingLocal = sdp;
+            m_lastOffer = sdp;
+            m_offered = m_wanted;
             m_state = RTCSignalingState::HaveLocalOffer;
             break;
         case RTCSdpType::Answer:
@@ -171,7 +446,8 @@ private:
             break;
         }
         m_hasLocalDescription = true;
-        setLocalDescriptionSucceeded(states(), std::nullopt, nullptr, std::nullopt);
+        auto sctp = described(description ? description->sdp() : m_state == RTCSignalingState::Stable ? m_currentLocal.second : m_pendingLocal);
+        setLocalDescriptionSucceeded(states(), std::nullopt, WTF::move(sctp), 262144);
         tellCandidates();
     }
 
@@ -203,7 +479,49 @@ private:
             m_state = RTCSignalingState::Stable;
             break;
         }
-        setRemoteDescriptionSucceeded(states(), std::nullopt, nullptr, std::nullopt);
+        std::optional<TransceiverStates> tracks;
+        if (description.type() != RTCSdpType::Rollback)
+            tracks = remoteTracks(description.sdp());
+        auto sctp = described(description.sdp());
+        setRemoteDescriptionSucceeded(states(), WTF::move(tracks), WTF::move(sctp), 262144);
+    }
+
+    // after a description is set: the transports appear, and connect once both sides have spoken
+    std::unique_ptr<RTCSctpTransportBackend> described(const String& sdp)
+    {
+        if (m_state == RTCSignalingState::Stable && !m_currentRemote.second.isNull()) {
+            m_negotiated = m_offered;
+            if (!std::exchange(m_connecting, true))
+                callOnMainThread([transport = m_transport] { transport->startConnecting(); });
+        }
+        bool channels = sdp.contains("m=application"_s) || m_hasSctp;
+        m_hasSctp = channels;
+        if (!channels)
+            return nullptr;
+        return makeUnique<Str0mSctpBackend>(m_transport.get());
+    }
+
+    ExceptionOr<Ref<RTCRtpTransceiver>> added(const String& kind, RefPtr<MediaStreamTrack>&& track, const RTCRtpTransceiverInit& init)
+    {
+        bool video = kind == "video"_s;
+        auto number = m_connection->addTrack(video, init.streams.isEmpty() ? String() : init.streams[0]->id());
+        RefPtr<RTCRtpTransceiver> transceiver = number ? newTransceiver(*number, video, WTF::move(track)) : nullptr;
+        if (!transceiver)
+            return Exception { ExceptionCode::InvalidStateError, "The connection is closed"_s };
+        static_cast<Str0mTransceiverBackend&>(transceiver->backend()).wanted(init.direction);
+        needsNegotiation();
+        return transceiver.releaseNonNull();
+    }
+
+    ExceptionOr<Ref<RTCRtpTransceiver>> addTransceiver(const String& kind, const RTCRtpTransceiverInit& init, IgnoreNegotiationNeededFlag) final
+    {
+        return added(kind, nullptr, init);
+    }
+
+    ExceptionOr<Ref<RTCRtpTransceiver>> addTransceiver(Ref<MediaStreamTrack>&& track, const RTCRtpTransceiverInit& init) final
+    {
+        auto kind = track->kind();
+        return added(kind, RefPtr<MediaStreamTrack> { WTF::move(track) }, init);
     }
 
     DescriptionStates states() const
@@ -249,14 +567,25 @@ private:
     void restartIce() final { }
     bool setConfiguration(MediaEndpointConfiguration&&) final { return true; }
     void gatherDecoderImplementationName(Function<void(String&&)>&& callback) final { callback({ }); }
-    void getStats(Ref<DeferredPromise>&& promise) final { promise->reject(ExceptionCode::NotSupportedError); }
-    void getStats(RTCRtpSender&, Ref<DeferredPromise>&& promise) final { promise->reject(ExceptionCode::NotSupportedError); }
-    void getStats(RTCRtpReceiver&, Ref<DeferredPromise>&& promise) final { promise->reject(ExceptionCode::NotSupportedError); }
-    bool isNegotiationNeeded(uint32_t) const final { return true; }
+    // (an empty report: sites read what is there)
+    static void emptyStats(DeferredPromise& promise) { promise.resolve<IDLInterface<RTCStatsReport>>(RTCStatsReport::create([](auto&) { })); }
+    void getStats(Ref<DeferredPromise>&& promise) final { emptyStats(promise.get()); }
+    void getStats(RTCRtpSender&, Ref<DeferredPromise>&& promise) final { emptyStats(promise.get()); }
+    void getStats(RTCRtpReceiver&, Ref<DeferredPromise>&& promise) final { emptyStats(promise.get()); }
+    bool isNegotiationNeeded(uint32_t event) const final { return event > m_negotiated; }
     std::optional<bool> canTrickleIceCandidates() const final { return true; }
     bool isLocalDescriptionSet() const final { return m_hasLocalDescription; }
 
     const Ref<Str0mConnection> m_connection;
+    const Ref<Str0mTransportState> m_transport;
+    HashMap<String, Ref<MediaStream>> m_streams;
+    // negotiation-needed events: asked for, in the offer being made, agreed
+    uint32_t m_wanted { 0 };
+    uint32_t m_offered { 0 };
+    uint32_t m_negotiated { 0 };
+    bool m_hasChannel { false };
+    bool m_hasSctp { false };
+    bool m_connecting { false };
     RTCSignalingState m_state { RTCSignalingState::Stable };
     std::pair<RTCSdpType, String> m_currentLocal { RTCSdpType::Offer, { } };
     std::pair<RTCSdpType, String> m_currentRemote { RTCSdpType::Offer, { } };
