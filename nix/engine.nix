@@ -15,6 +15,7 @@ pkgs.stdenv.mkDerivation {
   selectionScript = ../engine/selection.js;
   quotesScript = ../engine/quotes.js;
   sitesScript = ../engine/sites.js;
+  passwordsScript = ../engine/passwords.js;
   buffersHeader = ../engine/buffers.h;
   memoryHeader = ../engine/memory.h;
   watchHeader = ../engine/watch.h;
@@ -31,6 +32,7 @@ pkgs.stdenv.mkDerivation {
     { echo 'static const char selection_js[] = {'; od -An -v -tx1 $selectionScript | sed 's/\([0-9a-f][0-9a-f]\)/0x\1,/g'; echo '0};'; } > selection.h
     { echo 'static const char quotes_js[] = {'; od -An -v -tx1 $quotesScript | sed 's/\([0-9a-f][0-9a-f]\)/0x\1,/g'; echo '0};'; } > quotes.h
     { echo 'static const char sites_js[] = {'; od -An -v -tx1 $sitesScript | sed 's/\([0-9a-f][0-9a-f]\)/0x\1,/g'; echo '0};'; } > sites.h
+    { echo 'static const char passwords_js[] = {'; od -An -v -tx1 $passwordsScript | sed 's/\([0-9a-f][0-9a-f]\)/0x\1,/g'; echo '0};'; } > passwords.h
     $CC -O2 -Wall -Wno-unused-parameter -I. -DEXTENSION_DIR="\"$out/lib/memrium-web\"" -x c $src -o memrium_web_engine \
       $(pkg-config --cflags --libs wpe-webkit-2.0 wpe-platform-2.0 wpe-platform-headless-2.0 glib-2.0 gio-2.0)
   '';

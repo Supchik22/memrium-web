@@ -1,0 +1,117 @@
+//! The C interface (`include/memrium_rtc.h`), for WebKit's C++.
+
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ptr;
+
+use crate::{Notice, Peer};
+
+pub const CONNECTED: c_int = 0;
+pub const DISCONNECTED: c_int = 1;
+pub const CHANNEL_OPEN: c_int = 2;
+pub const DATA: c_int = 3;
+pub const CHANNEL_CLOSED: c_int = 4;
+pub const FAILED: c_int = 5;
+
+type Callback = extern "C" fn(user: *mut c_void, kind: c_int, channel: u32, binary: c_int, data: *const u8, len: usize);
+
+struct User(*mut c_void);
+// the C side says its pointer may be used from the peer's thread
+unsafe impl Send for User {}
+
+impl User {
+    fn get(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+/// # Safety
+/// `user` must stay valid, and usable from another thread, until [`memrium_rtc_free`].
+#[no_mangle]
+pub unsafe extern "C" fn memrium_rtc_new(loopback: c_int, callback: Callback, user: *mut c_void) -> *mut Peer {
+    let user = User(user);
+    let peer = Peer::new(loopback != 0, move |notice| {
+        let (kind, channel, binary, data) = match &notice {
+            Notice::Connected => (CONNECTED, 0, false, &[][..]),
+            Notice::Disconnected => (DISCONNECTED, 0, false, &[][..]),
+            Notice::ChannelOpen { channel, label } => (CHANNEL_OPEN, *channel, false, label.as_bytes()),
+            Notice::Data { channel, binary, data } => (DATA, *channel, *binary, &data[..]),
+            Notice::ChannelClosed { channel } => (CHANNEL_CLOSED, *channel, false, &[][..]),
+            Notice::Failed(why) => (FAILED, 0, false, why.as_bytes()),
+        };
+        callback(user.get(), kind, channel, binary as c_int, data.as_ptr(), data.len());
+    });
+    peer.map_or(ptr::null_mut(), |p| Box::into_raw(Box::new(p)))
+}
+
+/// # Safety
+/// `peer` comes from [`memrium_rtc_new`] and is not used again. Not from the callback.
+#[no_mangle]
+pub unsafe extern "C" fn memrium_rtc_free(peer: *mut Peer) {
+    if !peer.is_null() {
+        drop(Box::from_raw(peer));
+    }
+}
+
+fn string(result: Result<String, String>) -> *mut c_char {
+    result.ok().and_then(|s| CString::new(s).ok()).map_or(ptr::null_mut(), CString::into_raw)
+}
+
+unsafe fn str_of<'a>(s: *const c_char) -> &'a str {
+    CStr::from_ptr(s).to_str().unwrap_or("")
+}
+
+/// The offer, or null. Free it with [`memrium_rtc_string_free`].
+///
+/// # Safety
+/// `peer` is alive; not from the callback.
+#[no_mangle]
+pub unsafe extern "C" fn memrium_rtc_offer(peer: *const Peer) -> *mut c_char {
+    string((*peer).offer())
+}
+
+/// # Safety
+/// As [`memrium_rtc_offer`]; `offer` is a C string.
+#[no_mangle]
+pub unsafe extern "C" fn memrium_rtc_accept(peer: *const Peer, offer: *const c_char) -> *mut c_char {
+    string((*peer).accept(str_of(offer)))
+}
+
+/// # Safety
+/// As [`memrium_rtc_accept`].
+#[no_mangle]
+pub unsafe extern "C" fn memrium_rtc_answer(peer: *const Peer, answer: *const c_char) -> c_int {
+    (*peer).answer(str_of(answer)).is_ok() as c_int
+}
+
+/// # Safety
+/// As [`memrium_rtc_accept`].
+#[no_mangle]
+pub unsafe extern "C" fn memrium_rtc_candidate(peer: *const Peer, candidate: *const c_char) -> c_int {
+    (*peer).candidate(str_of(candidate)).is_ok() as c_int
+}
+
+/// The channel's number, or -1.
+///
+/// # Safety
+/// As [`memrium_rtc_accept`].
+#[no_mangle]
+pub unsafe extern "C" fn memrium_rtc_channel(peer: *const Peer, label: *const c_char) -> c_int {
+    (*peer).channel(str_of(label)).map_or(-1, |n| n as c_int)
+}
+
+/// # Safety
+/// `peer` is alive; `data` holds `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn memrium_rtc_send(peer: *const Peer, channel: u32, binary: c_int, data: *const u8, len: usize) {
+    let data = if len == 0 { &[][..] } else { std::slice::from_raw_parts(data, len) };
+    (*peer).send(channel, binary != 0, data);
+}
+
+/// # Safety
+/// `s` comes from this library, or is null.
+#[no_mangle]
+pub unsafe extern "C" fn memrium_rtc_string_free(s: *mut c_char) {
+    if !s.is_null() {
+        drop(CString::from_raw(s));
+    }
+}

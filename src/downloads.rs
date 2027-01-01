@@ -67,6 +67,11 @@ impl Downloads {
         self.list.iter_mut().filter(|d| d.number == number).for_each(|d| d.state = why.clone().map_or(State::Done, State::Failed));
     }
 
+    /// The engine died: what it was fetching is not fetched any more.
+    pub fn interrupted(&mut self) {
+        self.list.iter_mut().filter(|d| d.state == State::Going).for_each(|d| d.state = State::Failed("The engine stopped".into()));
+    }
+
     /// How far the downloads going on are, taken together; `None`: none is.
     pub fn progress(&self) -> Option<f32> {
         let (sum, n) = self.list.iter().filter(|d| d.state == State::Going).fold((0.0, 0), |(s, n), d| (s + d.part, n + 1));

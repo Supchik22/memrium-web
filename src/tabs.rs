@@ -51,6 +51,8 @@ pub struct Tab {
     pub memory: u32,
     /// put to sleep for taking too much: it is loaded again only when asked
     pub heavy: bool,
+    /// it was in front when the engine died: it says so, and is loaded again only when asked
+    pub crashed: bool,
     /// since when the tab has not been the one in front (None: it is, or it has not been noticed yet)
     pub idle_since: Option<std::time::Instant>,
     /// the page makes sound now: it is not put to sleep for being left alone

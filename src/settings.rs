@@ -86,11 +86,15 @@ pub struct Prefs {
     pub tools: Vec<String>,
     /// ads and trackers blocked, and the sites left alone
     pub block_ads: bool,
+    /// passwords are filled into sign-in forms, and offered to be saved
+    pub passwords: bool,
     pub unblocked: Vec<String>,
     /// the size pages are shown at where a site has none of its own, percent
     pub zoom: u32,
     pub round_selection: bool,
     pub moving_selection: bool,
+    /// while the theme is dark, every page is painted with its colours (a site may be left as it is)
+    pub dark_pages: bool,
     pub moving_tabs: bool,
     /// the browser's words and what sites are asked for: first parts of `language::BROWSER` and `SITES` (empty: the
     /// system's)
@@ -119,7 +123,7 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Prefs {
-        Prefs { search: SEARCHES[0].0.into(), home: HOME.into(), restore: true, bookmarks_bar: true, panel_bookmarks: false, layout: LAYOUTS[0].0.into(), header: "default".into(), glass: false, glass_clear: 55, panel_height: 46, front_share: 42, icon_tabs: false, history_buttons: true, reload_button: true, tools: Vec::new(), block_ads: true, unblocked: Vec::new(), zoom: crate::zoom::USUAL, round_selection: true, moving_selection: true, moving_tabs: true, language: String::new(), page_language: String::new(), tab_memory: 2048, tab_idle: 60, tabs_per_desktop: false, page_tabs: false, header_pattern: true, page_accent: false, menu_follows: false, newtab: Default::default(), sites: Default::default() }
+        Prefs { search: SEARCHES[0].0.into(), home: HOME.into(), restore: true, bookmarks_bar: true, panel_bookmarks: false, layout: LAYOUTS[0].0.into(), header: "default".into(), glass: false, glass_clear: 55, panel_height: 46, front_share: 42, icon_tabs: false, history_buttons: true, reload_button: true, tools: Vec::new(), block_ads: true, passwords: true, unblocked: Vec::new(), zoom: crate::zoom::USUAL, round_selection: true, moving_selection: true, dark_pages: false, moving_tabs: true, language: String::new(), page_language: String::new(), tab_memory: 2048, tab_idle: 60, tabs_per_desktop: false, page_tabs: false, header_pattern: true, page_accent: false, menu_follows: false, newtab: Default::default(), sites: Default::default() }
     }
 }
 
@@ -186,17 +190,19 @@ pub enum Section {
     Pages,
     Bookmarks,
     History,
+    Passwords,
     Privacy,
     About,
 }
 
-const SECTIONS: [(Section, &str, &str); 7] = [
+const SECTIONS: [(Section, &str, &str); 8] = [
     (Section::General, "settings", "General"),
     (Section::Look, "palette", "Look"),
     (Section::Pages, "globe", "Pages"),
     (Section::Bookmarks, "star", "Bookmarks"),
     (Section::History, "history", "History"),
-    (Section::Privacy, "lock", "Privacy"),
+    (Section::Passwords, "lock", "Passwords"),
+    (Section::Privacy, "shield", "Privacy"),
     (Section::About, "info", "About"),
 ];
 
@@ -271,6 +277,10 @@ struct Edit {
     new_profile: String,
     update: bool,
     clear_history: bool,
+    /// a saved sign-in to copy the password of, or to remove (with its name, to ask about)
+    copy_password: Option<zbus::zvariant::OwnedObjectPath>,
+    remove_password: Option<(zbus::zvariant::OwnedObjectPath, String)>,
+    import: Option<crate::import::Source>,
 }
 
 /// A row of a list of pages: its name, its address, and for a bookmark a button that removes it.
@@ -573,12 +583,22 @@ impl Web {
             new_profile: self.settings.new_profile.clone(),
             update: false,
             clear_history: false,
+            copy_password: None,
+            remove_password: None,
+            import: None,
         };
         let title = SECTIONS.iter().find(|s| s.0 == section).map_or("", |s| s.2);
         let mut body: Vec<Node<Edit>> = vec![layout::custom(0.0, 28.0, move |ui, r, _: &mut Edit| {
             let ink = ui.ink;
             ui.text(r[0] + 4.0, r[1] + 20.0, title, 20.0, true, ink, 0.95, Align::Left);
         })];
+        if section == Section::Passwords {
+            self.passwords.want_list();
+        }
+        if section == Section::General && self.passwords.sources.is_none() {
+            self.passwords.sources = Some(crate::import::sources());
+        }
+        let passwords = &self.passwords;
         let (store, icons) = (&self.store, &self.icons);
         match section {
             Section::General => {
@@ -601,6 +621,18 @@ impl Web {
                     layout::switch_row("Bring back last tabs", |e: &mut Edit| &mut e.p.restore),
                     layout::switch_row("Each desktop has its own tabs", |e: &mut Edit| &mut e.p.tabs_per_desktop),
                 ]));
+                let sources = passwords.sources.as_deref().unwrap_or_default();
+                if !sources.is_empty() {
+                    let mut lines: Vec<Node<Edit>> = sources.iter().map(|s| {
+                        let source = s.clone();
+                        layout::row(vec![layout::name(s.label.clone()).fill(), layout::button("Import", move |e: &mut Edit| e.import = Some(source.clone()))])
+                    }).collect();
+                    if !passwords.status.is_empty() {
+                        lines.push(layout::note(passwords.status.clone()));
+                    }
+                    body.push(group("Import from another browser", lines));
+                    body.push(layout::note("Bookmarks, history, cookies (so that you stay signed in) and passwords, into this profile. The other browser is not changed."));
+                }
                 body.push(self.profiles_group());
                 body.push(layout::note("A profile keeps its own logins, history, bookmarks and tabs: nothing of one is seen by another. Each opens in a window of its own."));
                 body.push(group("Phone", vec![layout::switch_row("Sync with the paired phone", |e: &mut Edit| &mut e.sync), layout::hint(self.phones.status())]));
@@ -645,6 +677,8 @@ impl Web {
                         layout::switch_row("Other tabs as icons only", |e: &mut Edit| &mut e.p.icon_tabs),
                     ]));
                 }
+                body.push(group("Dark pages", vec![layout::switch_row("Pages in the theme's colours while it is dark", |e: &mut Edit| &mut e.p.dark_pages)]));
+                body.push(layout::note("A site that looks wrong this way can keep its own colours: the shield in the address field."));
                 body.push(group("Selected text", vec![
                     layout::switch_row("Rounded selection", |e: &mut Edit| &mut e.p.round_selection),
                     layout::switch_row("Selection changes shape smoothly", |e: &mut Edit| &mut e.p.moving_selection),
@@ -699,6 +733,26 @@ impl Web {
                     .collect();
                 let nothing = if finder.is_empty() { "Nothing visited yet." } else { "No Results" };
                 body.extend(found(&mut self.settings.search, "Search the history…", rows, nothing));
+            }
+            Section::Passwords => {
+                body.push(group("", vec![layout::switch_row("Save and fill passwords", |e: &mut Edit| &mut e.p.passwords)]));
+                let rows: Vec<Node<Edit>> = passwords.index.iter().filter(|l| finder.matches(&format!("{} {}", l.origin, l.user))).take(SHOWN).map(|l| {
+                    let host = l.origin.split_once("://").map_or(l.origin.as_str(), |o| o.1).to_string();
+                    let name = format!("{}  ·  {}", host, l.user);
+                    let (copy, remove) = (l.item.clone(), l.item.clone());
+                    let asked = name.clone();
+                    layout::row(vec![
+                        layout::name(name).fill(),
+                        layout::button("Copy password", move |e: &mut Edit| e.copy_password = Some(copy.clone())),
+                        layout::button("Remove", move |e: &mut Edit| e.remove_password = Some((remove.clone(), asked.clone()))),
+                    ])
+                }).collect();
+                let nothing = if finder.is_empty() { "No saved passwords." } else { "No Results" };
+                body.extend(found(&mut self.settings.search, "Search passwords…", rows, nothing));
+                body.push(layout::note("Passwords are kept in the desktop's wallet, not in the browser's files."));
+                if !passwords.status.is_empty() {
+                    body.push(layout::note(passwords.status.clone()));
+                }
             }
             Section::Privacy => {
                 let mut shield = vec![layout::hint(self.shield.status()).fill()];
@@ -827,6 +881,17 @@ impl Web {
         }
         if let Some((url, title)) = e.remove {
             self.ask = Some(crate::Ask::Bookmark { url, title });
+            host.redraw = true;
+        }
+        if let Some(source) = e.import {
+            self.passwords.import(source);
+            host.redraw = true;
+        }
+        if let Some(item) = e.copy_password {
+            self.passwords.copy(item);
+        }
+        if let Some((item, name)) = e.remove_password {
+            self.ask = Some(crate::Ask::Password { item, name });
             host.redraw = true;
         }
         if e.clear_history {

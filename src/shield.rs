@@ -42,6 +42,8 @@ pub struct Shield {
     work: Option<Receiver<Event>>,
     /// per list: stamp, rules in it, whether the engine has taken them
     lists: Vec<(&'static str, u64, usize, bool)>,
+    /// the line that gave the engine each list's rules, to say again to a new one
+    said: Vec<(&'static str, String)>,
     /// lines the engine is to be told
     pub lines: Vec<String>,
     error: Option<String>,
@@ -168,7 +170,10 @@ impl Shield {
                     }
                     self.lists.retain(|l| l.0 != list);
                     self.lists.push((list, stamp, count, false));
-                    self.lines.push(format!("rules {list} {stamp} {}", file.display()));
+                    let line = format!("rules {list} {stamp} {}", file.display());
+                    self.said.retain(|s| s.0 != list);
+                    self.said.push((list, line.clone()));
+                    self.lines.push(line);
                 }
                 Ok(Event::Failed(why)) => {
                     heard = true;
@@ -203,6 +208,13 @@ impl Shield {
         self.told = Some((on, excepted.to_vec()));
         self.lines.push(format!("block {}", u8::from(on)));
         self.lines.push(format!("excepts {}", excepted.join(" ")));
+    }
+
+    /// The engine is a new one and knows nothing: what is blocked and the rules are to be told again (with `sync`).
+    pub fn renew(&mut self) {
+        self.told = None;
+        self.lines = self.said.iter().map(|s| s.1.clone()).collect();
+        self.lists.iter_mut().for_each(|l| l.3 = false);
     }
 
     pub fn status(&self) -> String {

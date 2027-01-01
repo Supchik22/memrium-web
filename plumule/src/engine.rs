@@ -59,6 +59,8 @@ pub enum Said {
     PipEnd(u32),
     /// a page began or ceased to make sound
     Audio(u32, bool),
+    /// a sign-in form of a page: what passwords.js says of it, as JSON (it may hold a password)
+    Login(u32, String),
     /// the colour a page asks its surroundings to be
     Theme(u32, Option<[u8; 3]>),
     /// the text a prompt starts with, told before its `Dialog`
@@ -150,6 +152,7 @@ pub fn parse(line: &str) -> Option<Said> {
         }
         "pipend" => Said::PipEnd(tab),
         "audio" => Said::Audio(tab, rest == "1"),
+        "login" => Said::Login(tab, rest.to_string()),
         // (the first number of these is the dialog's or the download's)
         "dialogdefault" => Said::DialogDefault(tab, unescape(rest)),
         "dialog" => {

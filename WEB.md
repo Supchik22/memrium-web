@@ -219,9 +219,77 @@ Context menu (drawn by the browser for what WebKit reports under it, `page.rs`),
 zoom per site (Ctrl +/−/0, Ctrl+wheel, `zoom.rs`), full screen for videos and F11, tabs reordered by dragging,
 Ctrl+Shift+R, Ctrl+K / Ctrl+E, F6 / Alt+D, Alt+Home, Alt+Enter in the address field, Esc stops loading.
 
-## Not there yet
-Tearing a tab off, pictures on the clipboard, permissions (all denied), input methods, HTTP passwords and certificate
-errors, a crashed page process, WebRTC, DRM video, extensions.
+## Not there yet (plan, checked 2026-12-30)
+Checked by asking the installed engine, headless, on a local test page which web APIs there are, and against
+`engine/engine.c`. An API being there does not mean it was tried; codecs (H.264, H.265, VP9, AV1, AAC, Opus) only
+answered "probably" to `canPlayType`.
+
+Felt in daily use:
+- [ ] Permissions: ask instead of denying all (`permission()` in `engine.c`): camera, microphone, screen sharing,
+  notifications, location. No WPE rebuild needed. The test saw no camera at all, to be looked into.
+- [ ] HTTP passwords (a server's login box): no handler.
+- [ ] Certificate errors: no handler, no page to explain or go on.
+- [ ] WebRTC (no `RTCPeerConnection`): calls in Meet, Discord, Zoom, Telegram Web. Needs a trial build of WPE; how
+  well the port does it is not known.
+- [ ] DRM video (no EME, no Widevine): Netflix, Spotify web.
+- [ ] Passkeys and security keys (no WebAuthn).
+- [ ] Push notifications from sites.
+
+Rarely felt:
+- [ ] WebGPU.
+- [ ] Speech recognition (speech synthesis is there).
+- [ ] WebUSB, Web Bluetooth, Web Serial, WebHID, Web MIDI.
+- [ ] Payment Request.
+- [ ] `navigator.share`.
+- [ ] File pickers from scripts (`showOpenFilePicker`).
+- [ ] WebTransport.
+- [ ] Native HLS (sites with hls.js should manage through MSE).
+
+In the browser itself:
+- [ ] Chrome extensions (only our own, PLUGINS.md).
+- [ ] Pictures on the clipboard.
+- [ ] Input methods (IME).
+- [ ] Tearing a tab off into a window.
+- [ ] A page that hangs (only one that dies is noticed), and a hung engine.
+
+## WebRTC: our own backend inside WebKit (chosen 2026-12-30, not started)
+Chosen over waiting for LibWebRTC in WPE 2.56 (~March 2027), building the unfinished GstWebRTC
+(`-DUSE_GSTREAMER_WEBRTC=ON`) and a script bridge without rebuilding WebKit.
+
+- WebKit's side of it: `Source/WebCore/Modules/mediastream/PeerConnectionBackend.h` (18 pure virtual methods) and the
+  `RTC*Backend.h` beside it (sender, receiver, transceiver, ICE, DTLS, SCTP, transform), plus the data channel handler.
+  The GStreamer backend in the 2.54.4 tarball, the model to read, is about 11 thousand lines.
+- Agreed 2027-01-01: a thin C++ layer for those interfaces, the protocols in Rust (`str0m`) behind a C ABI, not
+  written by us. Encoding and decoding with GStreamer.
+- Incremental build: `web/nix/dev-build.sh` (in `~/Data/wpe-build`).
+- Steps: (1) an incremental WebKit build in a directory of its own (the nix recipe rebuilds everything, ~1 h 50 min);
+  (2) data channel between two pages; (3) audio call on a test page; (4) video; (5) real sites.
+- Needed beside it: the browser asking for camera and microphone, and why the engine sees no camera.
+- Cost: our patch has to be carried over every WebKit update.
+
+## WebGPU (planned 2027-01-01, after calls)
+WPE 2.54.4 has the JavaScript API (`WebCore/Modules/WebGPU`) and the `ENABLE_WEBGPU` option (off), but the
+implementation (`Source/WebGPU`, Metal) is built for Apple only. Plan: put `wgpu` (`wgpu-native`, the `webgpu.h` C API,
+on Vulkan) under `WebCore/Modules/WebGPU/Implementation`.
+
+To check first: how far WebKit's `webgpu.h` differs from `wgpu-native`'s; how much of the code between processes is
+Apple-only; whether the WGSL compiler in the tree is needed at all (`wgpu` has `naga`).
+
+## Crashes (2026-12-24)
+- **A page's process dies** (crash, or its memory limit): the engine puts a "This page crashed" page with a Reload link in
+  its place, under the same address and name. Nothing is loaded again by itself; Reload, Ctrl+R or the link does it. A
+  page that dies more than three times in a minute (also over that very message) is left blank. An alert or file
+  dialog the dead page had open stays on the screen until closed; its answer goes nowhere.
+- **The engine dies**: the browser starts another and tells it everything anew (size, colours, marks, zoom, shield rules,
+  sites, buffers). All tabs are asleep and load when shown; the one that was in front says it crashed and waits for a
+  press. Downloads under way are marked failed. After three restarts in a minute the engine is left stopped, and a
+  press on the window tries again. A hung engine is not noticed.
+
+## Dark pages (2026-12-24)
+Settings → Look → Dark pages (off at first): while the desktop's theme is dark, every page is painted as with Theme
+Colours (`paint 0|1`). A site with Dark Colours is inverted instead; "Keep Its Own Colours" in the shield's card leaves
+a site out. When the theme turns light, open pages get their own colours back without a reload. Pages are not told
+`prefers-color-scheme: dark`, so a site's own dark design is not used.
 
 ## Ideas discussed 2026-12-04 (not built, in rough order)
 
@@ -246,3 +314,14 @@ opens them. A right click on a button takes it off, a drag moves it. Kept as `to
 
 "This Site" left the ⋮ menu for the card under the shield (switches, browser disguise, place); a right click on a
 switch there pins it.
+
+## Passwords, and bringing a profile over
+
+- Passwords are items of the desktop's wallet (Secret Service: `memrium_secrets`, KWallet), one for a profile, a site and a
+  name; the browser's files hold none. `engine/passwords.js` (top frame, a world of its own) finds sign-in forms; the
+  engine says `login <tab> <json>` and takes `fill <json>`. Only https, and http of this computer.
+  A wallet of another session (KDE's, Memrium's) has its own items.
+- Settings → General → Import from another browser: Brave, Chrome, Chromium profiles (`apps/web/src/import.rs`):
+  bookmarks (folders are flattened), history (the newest 5000), cookies (engine command `cookie`), passwords. Not the
+  open tabs, extensions or local storage.
+- The wallet's test runs only on a private bus: see `apps/web/src/wallet.rs`.

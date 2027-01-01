@@ -27,6 +27,12 @@ pub struct Buffers {
 }
 
 impl Buffers {
+    /// The engine is a new one: its buffers are numbered anew and it has not been asked for any. The pictures go on
+    /// being numbered from where they were, so that the window takes none for one it has.
+    pub fn renew(&mut self) {
+        *self = Buffers { pictures: self.pictures, refused: self.refused, ..Default::default() };
+    }
+
     pub fn add(&mut self, number: u32, buffer: Arc<DmaBuf>) {
         self.all.insert(number, buffer);
     }

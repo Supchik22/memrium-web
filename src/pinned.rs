@@ -54,7 +54,7 @@ const MENUS: [(&str, &str, &str); 6] = [
     ("Watch for Changes", "watch", "eye"),
 ];
 /// The site's switches and the video's buttons, in the order of `SWITCHES` and `VIDEO`: name and icon.
-const SWITCH_TOOLS: [(&str, &str); 8] = [("copy", "copy"), ("paste", "clipboard-paste"), ("awake", "pin"), ("no-hold", "lock-open"), ("dark", "moon"), ("full-in-tab", "shrink"), ("hide-screen", "monitor"), ("theme-colours", "palette")];
+const SWITCH_TOOLS: [(&str, &str); 9] = [("copy", "copy"), ("paste", "clipboard-paste"), ("awake", "pin"), ("no-hold", "lock-open"), ("dark", "moon"), ("full-in-tab", "shrink"), ("hide-screen", "monitor"), ("theme-colours", "palette"), ("own-colours", "sun")];
 const VIDEO_TOOLS: [(&str, &str); 6] = [("faster", "zap"), ("slower", "gauge"), ("usual-speed", "play"), ("video-back", "skip-back"), ("video-forward", "skip-forward"), ("video-controls", "sliders-vertical")];
 
 /// One pinned button as it is now: the name kept, its icon, the menu's entry.

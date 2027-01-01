@@ -1,0 +1,16 @@
+[package]
+license = "GPL-3.0-or-later"
+name = "memrium-web-rtc"
+version = "0.1.0"
+edition = "2021"
+description = "WebRTC for Memrium Web's WebKit: str0m, its sockets and threads, behind a C interface."
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
+if-addrs = "0.13"
+
+# on its own (not in the desktop's workspace): WebKit's nix recipe builds it
+[workspace]

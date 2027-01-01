@@ -265,6 +265,9 @@
     // left as they are. Run again (another palette) it repaints.
     case "theme": {
       if (window.memriumTheme) { window.memriumTheme(arg); return ""; }
+      // (nothing: the page's own colours, and this one has them)
+      if (!arg) return "";
+      let off = false;
       let [ground, ink, accent] = arg;
       const root = document.documentElement;
       if (!root) return "";
@@ -348,6 +351,7 @@
       };
 
       const paint = list => {
+        if (off) return;
         sheet.disabled = true;
         (document.head || root).appendChild(still);
         const found = [];
@@ -396,7 +400,13 @@
         }
       }).observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ["class", "style"] });
 
-      window.memriumTheme = palette => { [ground, ink, accent] = palette; whole(); };
+      window.memriumTheme = palette => {
+        // `null`: the page's own colours again; a palette later paints it anew
+        off = !palette;
+        if (off) { sheet.disabled = true; return; }
+        [ground, ink, accent] = palette;
+        whole();
+      };
       whole();
       // sheets that come late change what was read
       if (document.readyState !== "complete") window.addEventListener("load", whole, { once: true });

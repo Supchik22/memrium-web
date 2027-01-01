@@ -136,6 +136,41 @@ impl Store {
         }
     }
 
+    /// Adds what another browser had and this one lacks; how many bookmarks and pages were new.
+    pub fn import(&mut self, bookmarks: &[(String, String)], history: &[Visited]) -> (usize, usize) {
+        use std::collections::HashSet;
+        let mut have: HashSet<String> = self.bookmarks.iter().map(|b| b.url.clone()).collect();
+        let at = now();
+        let before = self.bookmarks.len();
+        // (the menus list the last added first: the other browser's first stays first)
+        for (url, title) in bookmarks.iter().rev() {
+            if have.insert(url.clone()) {
+                self.bookmarks.push(Bookmark { url: url.clone(), title: title.clone(), changed: at, removed: false });
+            }
+        }
+        let marked = self.bookmarks.len() - before;
+        if marked > 0 {
+            if let Some(dir) = &self.dir {
+                write(&dir.join("bookmarks.json"), &self.bookmarks);
+            }
+        }
+        let mine: HashSet<&str> = self.history.iter().map(|v| v.url.as_str()).collect();
+        let new: Vec<Visited> = history.iter().filter(|v| !mine.contains(v.url.as_str())).cloned().collect();
+        let mut visited = new.len();
+        self.history.extend(new);
+        if self.history.len() > KEPT {
+            self.history.sort_by_key(|v| std::cmp::Reverse(v.last));
+            let kept: HashSet<&str> = self.history[..KEPT].iter().map(|v| v.url.as_str()).collect();
+            visited = history.iter().filter(|v| kept.contains(v.url.as_str())).count().min(visited);
+            drop(kept);
+            self.history.truncate(KEPT);
+        }
+        self.unsaved = true;
+        self.written = None;
+        self.flush(false);
+        (marked, visited)
+    }
+
     /// Takes in what the Link daemon brought from the phone (only the window that keeps the tabs does, so that a
     /// page sent here opens once); the pages to open.
     pub fn absorb(&mut self, desk: &Desk) -> Vec<Sent> {

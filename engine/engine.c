@@ -13,8 +13,9 @@
  *         palette GROUND(r g b) INK(r g b) ACCENT(r g b) (the theme's, for pages painted with it) | accent R G B (the desktop's accent, 0..255: the colour of selected text)
  *         marks ROUND MOVE (0/1: selected text drawn rounded, and its shape moving)
  *         release N (a buffer is the engine's again) | share 1 FORMAT:MODIFIER … | share 0 (see buffers.h)
+ *         paint 0|1 (every page is painted with the palette, but those with d or o)
  *         sites HOST|FLAGS|AGENT|LAT|LON|ZONE … (what is turned on per site; FLAGS: c copy, p paste, a awake, h not held,
- *         d dark, t the theme's colours, f full screen stays in the tab, s screen size hidden; AGENT: - chrome android iphone; LAT LON ZONE: - for one's own place) | video WHAT | unclutter
+ *         d dark, t the theme's colours, o keeps its own colours whatever `paint` says, f full screen stays in the tab, s screen size hidden; AGENT: - chrome android iphone; LAT LON ZONE: - for one's own place) | video WHAT | unclutter
  *         pip ID W H (the video of page ID fills a picture of this size, sent apart from the pages') | pip 0 | pipack
  *         pipdo toggle|back|forward | lang TAG… (what sites are asked for, the first most)
  *         pagetext (the page in front says its text) | mark JSON (colours and words painted on the page) | unmark
@@ -56,6 +57,7 @@
 #include "selection.h"
 #include "quotes.h"
 #include "sites.h"
+#include "passwords.h"
 
 #include "buffers.h"
 static int last_handed;
@@ -75,6 +77,10 @@ typedef struct {
     /* what the browser adds to this page, and whether the rules against ads are among it */
     WebKitUserContentManager *content;
     int blocking;
+    /* its process died: how often lately (since when), and whether the page saying so stands in its place
+     * (1: it is on its way, 2: it is there) */
+    int crashes, down;
+    gint64 crashed_since;
 } Page;
 
 static GHashTable *pages;
@@ -83,6 +89,7 @@ static WPEDisplay *display;
 static WebKitNetworkSession *session;
 /* what the engine adds to every page */
 static WebKitUserScript *selection;
+static WebKitUserScript *passwords;
 static WebKitUserStyleSheet *sheet;
 /* the rules against ads and trackers: LIST -> WebKitUserContentFilter, whether to use them, and where not to */
 static WebKitUserContentFilterStore *store;
@@ -631,10 +638,10 @@ static int site_has(Page *page, char flag)
 }
 
 /* one feature of sites.js, on the sites that have it turned on */
-static void add_feature(Page *page, const char *call, char **hosts, WebKitUserContentInjectedFrames frames, WebKitUserScriptInjectionTime when)
+static void add_feature(Page *page, const char *call, char **hosts, char **but, WebKitUserContentInjectedFrames frames, WebKitUserScriptInjectionTime when)
 {
     char *source = g_strconcat(sites_js, call, NULL);
-    WebKitUserScript *script = webkit_user_script_new(source, frames, when, (const char *const *)hosts, NULL);
+    WebKitUserScript *script = webkit_user_script_new(source, frames, when, (const char *const *)hosts, (const char *const *)but);
     webkit_user_content_manager_add_script(page->content, script);
     webkit_user_script_unref(script);
     g_free(source);
@@ -642,36 +649,63 @@ static void add_feature(Page *page, const char *call, char **hosts, WebKitUserCo
 
 /* the theme's ground, ink and accent as sites.js takes them; empty until the browser has said */
 static char palette[96];
+static int colours[9] = { 250, 250, 250, 30, 30, 30, 40, 110, 220 };
+/* every page is painted with them, not only those of the sites that asked */
+static int paint_all;
+
+static int painted(Page *page)
+{
+    return site_has(page, 't') || (paint_all && !site_has(page, 'd') && !site_has(page, 'o'));
+}
+
+/* the page as it is open now is painted, or given its own colours back */
+static void repaint(Page *page)
+{
+    if (!*palette)
+        return;
+    char *source = g_strdup_printf("%s(\"theme\", %s);", sites_js, painted(page) ? palette : "null");
+    webkit_web_view_evaluate_javascript(page->web, source, -1, NULL, NULL, NULL, NULL, NULL);
+    g_free(source);
+}
 
 static void equip(Page *page)
 {
     static const struct { char flag; const char *name; } features[] = { { 'c', "copy" }, { 'p', "paste" }, { 'a', "awake" }, { 'h', "nohold" }, { 'd', "dark" }, { 't', "theme" }, { 'f', "tabfull" }, { 's', "hidescreen" } };
     webkit_user_content_manager_remove_all_scripts(page->content);
     webkit_user_content_manager_add_script(page->content, selection);
-    add_feature(page, "(\"listen\");", NULL, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START);
+    webkit_user_content_manager_add_script(page->content, passwords);
+    add_feature(page, "(\"listen\");", NULL, NULL, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START);
     for (size_t f = 0; f < G_N_ELEMENTS(features); f++) {
         GPtrArray *hosts = g_ptr_array_new_with_free_func(g_free);
         for (int i = 0; i < site_count; i++)
             if (strchr(sites[i].flags, features[f].flag))
                 g_ptr_array_add(hosts, g_strdup_printf("*://*.%s/*", sites[i].host));
         int themed = features[f].flag == 't';
-        if (hosts->len && !(themed && !*palette)) {
+        /* painting every page: the script goes everywhere but to the sites left as they are */
+        int everywhere = themed && paint_all;
+        GPtrArray *but = g_ptr_array_new_with_free_func(g_free);
+        for (int i = 0; everywhere && i < site_count; i++)
+            if (strchr(sites[i].flags, 'd') || strchr(sites[i].flags, 'o'))
+                g_ptr_array_add(but, g_strdup_printf("*://*.%s/*", sites[i].host));
+        g_ptr_array_add(but, NULL);
+        if ((hosts->len || everywhere) && !(themed && !*palette)) {
             g_ptr_array_add(hosts, NULL);
             char *call = themed ? g_strdup_printf("(\"theme\", %s);", palette) : g_strdup_printf("(\"%s\");", features[f].name);
             /* darkness is judged once the page is there, and its frames are turned back by it */
             int dark = features[f].flag == 'd';
-            add_feature(page, call, (char **)hosts->pdata, themed ? WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES : dark ? WEBKIT_USER_CONTENT_INJECT_TOP_FRAME : WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+            add_feature(page, call, everywhere ? NULL : (char **)hosts->pdata, everywhere ? (char **)but->pdata : NULL, themed ? WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES : dark ? WEBKIT_USER_CONTENT_INJECT_TOP_FRAME : WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
                         dark || themed ? WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END : WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START);
             g_free(call);
         }
         g_ptr_array_free(hosts, TRUE);
+        g_ptr_array_free(but, TRUE);
     }
     for (int i = 0; i < site_count; i++) {
         if (!strcmp(sites[i].zone, "-"))
             continue;
         char *hosts[] = { g_strdup_printf("*://*.%s/*", sites[i].host), NULL };
         char *call = g_strdup_printf("(\"place\", [%s, %s, \"%s\"]);", sites[i].lat, sites[i].lon, sites[i].zone);
-        add_feature(page, call, hosts, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START);
+        add_feature(page, call, hosts, NULL, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START);
         g_free(call);
         g_free(hosts[0]);
     }
@@ -801,6 +835,9 @@ static void touch_icon_found(GObject *source, GAsyncResult *result, gpointer id)
 
 static void load_changed(WebKitWebView *v, WebKitLoadEvent event, Page *page)
 {
+    /* the first load after a crash is the page that says so; any later one is the site again */
+    if (event == WEBKIT_LOAD_STARTED && page->down)
+        page->down = page->down == 1 ? 2 : 0;
     if (event == WEBKIT_LOAD_FINISHED) {
         const char *uri = webkit_web_view_get_uri(v);
         if (uri && (g_str_has_prefix(uri, "https://") || g_str_has_prefix(uri, "http://")))
@@ -842,6 +879,59 @@ static gboolean decide_response(WebKitPolicyDecision *decision)
         return FALSE;
     webkit_policy_decision_download(decision);
     return TRUE;
+}
+
+/* how often a page's process may die within a minute and still have the page saying so put in its place: that page is
+ * drawn by a process too, and one that dies over it must not be started for ever */
+#define CRASHES_SHOWN 3
+
+/* in place of a page whose process died: what happened, and a link that loads the address again. The address and the
+ * name stay, so the tab, the history and `reload` are as before; nothing is loaded again by itself. */
+static void crash_page(Page *page, const char *why)
+{
+    const char *uri = webkit_web_view_get_uri(page->web);
+    const char *title = webkit_web_view_get_title(page->web);
+    char *address = g_strdup(uri ? uri : "about:blank");
+    char *ground = g_strdup_printf("rgb(%d,%d,%d)", colours[0], colours[1], colours[2]);
+    char *ink = g_strdup_printf("rgb(%d,%d,%d)", colours[3], colours[4], colours[5]);
+    char *accent = g_strdup_printf("rgb(%d,%d,%d)", colours[6], colours[7], colours[8]);
+    char *html = g_markup_printf_escaped("<!DOCTYPE html><meta charset=\"utf-8\"><title>%s</title>"
+        "<style>html{background:%s;color:%s}body{font:15px system-ui,sans-serif;text-align:center;margin:28vh 24px 0}"
+        "h1{font-size:22px}p{opacity:.75}a{display:inline-block;margin-top:12px;padding:8px 22px;border-radius:18px;"
+        "border:1px solid %s;color:%s;text-decoration:none}</style>"
+        "<h1>This page crashed</h1><p>%s</p><a href=\"%s\">Reload</a>",
+        title ? title : "", ground, ink, accent, accent, why, address);
+    page->down = 1;
+    webkit_web_view_load_alternate_html(page->web, html, address, NULL);
+    g_free(html);
+    g_free(address);
+    g_free(ground);
+    g_free(ink);
+    g_free(accent);
+}
+
+static void crashed(WebKitWebView *v, WebKitWebProcessTerminationReason reason, Page *page)
+{
+    fprintf(stderr, "engine: the process of page %d died (%d)\n", page->id, (int)reason);
+    /* what the dead page asked or took is over */
+    forget_waiting(page->id);
+    if (pip == page) {
+        pip = NULL;
+        pip_waiting = 0;
+        fit(page);
+        say("pipend", page->id, "");
+    }
+    say("fullscreen", page->id, "0");
+    gint64 now = g_get_monotonic_time();
+    if (now - page->crashed_since > 60 * G_USEC_PER_SEC) {
+        page->crashed_since = now;
+        page->crashes = 0;
+    }
+    if (++page->crashes > CRASHES_SHOWN)
+        return;
+    if (page == shown)
+        forget_frame();
+    crash_page(page, reason == WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT ? "It took too much memory." : "The process that drew it stopped.");
 }
 
 /* memory.h */
@@ -914,6 +1004,40 @@ static void accent(int r, int g, int b)
 #include "snap.h"
 #include "watch.h"
 
+/* passwords.js has something to say of a sign-in form (JSON.stringify leaves no line breaks in it) */
+static void login_said(WebKitUserContentManager *manager, JSCValue *value, Page *page)
+{
+    char *what = jsc_value_to_string(value);
+    if (what && !strpbrk(what, "\r\n") && strlen(what) < 8192) {
+        printf("login %d %s\n", page->id, what);
+        fflush(stdout);
+    }
+    g_free(what);
+}
+
+/* "cookie \t domain \t path \t expires \t secure \t httponly \t samesite \t name \t value": one brought from another browser */
+static void take_cookie(const char *line)
+{
+    char **part = g_strsplit(line, "\t", 8);
+    if (g_strv_length(part) == 8 && *part[0] && *part[6]) {
+        SoupCookie *cookie = soup_cookie_new(part[6], part[7], part[0], part[1], -1);
+        gint64 expires = g_ascii_strtoll(part[2], NULL, 10);
+        if (expires > 0) {
+            GDateTime *at = g_date_time_new_from_unix_utc(expires);
+            if (at) {
+                soup_cookie_set_expires(cookie, at);
+                g_date_time_unref(at);
+            }
+        }
+        soup_cookie_set_secure(cookie, *part[3] == '1');
+        soup_cookie_set_http_only(cookie, *part[4] == '1');
+        soup_cookie_set_same_site_policy(cookie, *part[5] == '2' ? SOUP_SAME_SITE_POLICY_STRICT : *part[5] == '1' ? SOUP_SAME_SITE_POLICY_LAX : SOUP_SAME_SITE_POLICY_NONE);
+        webkit_cookie_manager_add_cookie(webkit_network_session_get_cookie_manager(session), cookie, NULL, NULL, NULL);
+        soup_cookie_free(cookie);
+    }
+    g_strfreev(part);
+}
+
 static void command(char *line)
 {
     static int buttons;
@@ -960,6 +1084,7 @@ static void command(char *line)
     if (sscanf(line, "palette %d %d %d %d %d %d %d %d %d", &k[0], &k[1], &k[2], &k[3], &k[4], &k[5], &k[6], &k[7], &k[8]) == 9) {
         for (int i = 0; i < 9; i++)
             k[i] = CLAMP(k[i], 0, 255);
+        memcpy(colours, k, sizeof colours);
         g_snprintf(palette, sizeof palette, "[[%d,%d,%d],[%d,%d,%d],[%d,%d,%d]]", k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], k[8]);
         GHashTableIter all;
         gpointer page;
@@ -967,11 +1092,21 @@ static void command(char *line)
         while (g_hash_table_iter_next(&all, NULL, &page)) {
             equip(page);
             /* pages open now are painted anew */
-            if (site_has(page, 't')) {
-                char *source = g_strdup_printf("%s(\"theme\", %s);", sites_js, palette);
-                webkit_web_view_evaluate_javascript(((Page *)page)->web, source, -1, NULL, NULL, NULL, NULL, NULL);
-                g_free(source);
-            }
+            if (painted(page))
+                repaint(page);
+        }
+        return;
+    }
+    if (sscanf(line, "paint %d", &a) == 1) {
+        if (paint_all == (a != 0))
+            return;
+        paint_all = a != 0;
+        GHashTableIter all;
+        gpointer page;
+        g_hash_table_iter_init(&all, pages);
+        while (g_hash_table_iter_next(&all, NULL, &page)) {
+            equip(page);
+            repaint(page);
         }
         return;
     }
@@ -990,6 +1125,10 @@ static void command(char *line)
         WebKitDownload *one = g_hash_table_lookup(downloads, GINT_TO_POINTER(a));
         if (one)
             webkit_download_cancel(one);
+        return;
+    }
+    if (g_str_has_prefix(line, "cookie\t")) {
+        take_cookie(line + 7);
         return;
     }
     if (g_str_has_prefix(line, "clip ")) {
@@ -1162,6 +1301,13 @@ static void command(char *line)
         char *script = g_strconcat(quotes_js, "(", line + 7, ");", NULL);
         webkit_web_view_evaluate_javascript(web, script, -1, "memrium", NULL, NULL, NULL, NULL);
         g_free(script);
+    } else if (g_str_has_prefix(line, "fill ")) {
+        /* a saved sign-in, as JSON: handed over as a value, never made into script */
+        GVariantDict arguments;
+        g_variant_dict_init(&arguments, NULL);
+        g_variant_dict_insert(&arguments, "what", "s", line + 5);
+        webkit_web_view_call_async_javascript_function(web, "window.memriumFill && window.memriumFill(JSON.parse(what))", -1,
+            g_variant_dict_end(&arguments), "memrium", NULL, NULL, NULL, NULL);
     } else if (g_str_has_prefix(line, "video ")) {
         /* (the word goes into the script as it is: letters only) */
         const char *what = line + 6;
@@ -1445,6 +1591,9 @@ static Page *add_page(int id, WebKitWebView *related)
     page->web = WEBKIT_WEB_VIEW(related
         ? g_object_new(WEBKIT_TYPE_WEB_VIEW, "display", display, "related-view", related, "user-content-manager", page->content, NULL)
         : g_object_new(WEBKIT_TYPE_WEB_VIEW, "display", display, "network-session", session, "user-content-manager", page->content, NULL));
+    /* (in the world of passwords.js alone: a page cannot speak through it) */
+    webkit_user_content_manager_register_script_message_handler(page->content, "login", "memrium");
+    g_signal_connect(page->content, "script-message-received::login", G_CALLBACK(login_said), page);
     /* (the view keeps it) */
     g_object_unref(page->content);
     refill(page);
@@ -1466,6 +1615,7 @@ static Page *add_page(int id, WebKitWebView *related)
     g_signal_connect(page->web, "create", G_CALLBACK(create), page);
     g_signal_connect(page->web, "decide-policy", G_CALLBACK(decide), page);
     g_signal_connect(page->web, "close", G_CALLBACK(closing), page);
+    g_signal_connect(page->web, "web-process-terminated", G_CALLBACK(crashed), page);
     g_signal_connect(page->web, "permission-request", G_CALLBACK(permission), page);
     g_signal_connect(page->web, "script-dialog", G_CALLBACK(script_dialog), page);
     g_signal_connect(page->web, "run-file-chooser", G_CALLBACK(choose), page);
@@ -1526,6 +1676,7 @@ int main(int argc, char **argv)
     store = webkit_user_content_filter_store_new(compiled);
     g_free(compiled);
     /* (in a world of its own: the page's scripts see none of it) */
+    passwords = webkit_user_script_new_for_world(passwords_js, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, "memrium", NULL, NULL);
     selection = webkit_user_script_new_for_world(selection_js, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, "memrium", NULL, NULL);
     pages = g_hash_table_new_full(NULL, NULL, NULL, g_free);
 

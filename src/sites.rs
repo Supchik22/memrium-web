@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The switches of a site, in the order of their commands: what the menu says.
-pub const SWITCHES: [&str; 8] = ["Allow Copying and Right Click", "Allow Pasting", "Always “In Front of the Screen”", "Don’t Let It Hold Me", "Dark Colours", "Full Screen Stays in Tab", "Hide Screen Size", "Theme Colours"];
+pub const SWITCHES: [&str; 9] = ["Allow Copying and Right Click", "Allow Pasting", "Always “In Front of the Screen”", "Don’t Let It Hold Me", "Dark Colours", "Full Screen Stays in Tab", "Hide Screen Size", "Theme Colours", "Keep Its Own Colours"];
 /// What `sites.js` calls the switches (none for the one of the window).
-const FEATURES: [Option<&str>; 8] = [Some("copy"), Some("paste"), Some("awake"), Some("nohold"), Some("dark"), None, Some("hidescreen"), Some("theme")];
+const FEATURES: [Option<&str>; 9] = [Some("copy"), Some("paste"), Some("awake"), Some("nohold"), Some("dark"), None, Some("hidescreen"), Some("theme"), None];
 /// What a site is told the browser is: the name kept, and in the menu.
 pub const AGENTS: [(&str, &str); 4] = [("", "Memrium Web"), ("chrome", "Chrome"), ("android", "Phone (Android)"), ("iphone", "Phone (iPhone)")];
 /// Where a site is told we are: name, latitude, longitude, time zone.
@@ -37,6 +37,8 @@ pub struct SiteRules {
     pub dark: bool,
     /// the page is painted with the theme's colours (not together with `dark`)
     pub theme: bool,
+    /// left out when every page is painted (dark pages)
+    pub own_colours: bool,
     /// told it has the whole screen while the window stays as it is
     pub tab_fullscreen: bool,
     /// the site is told the screen is as big as the window, always (as Firefox does with "resist fingerprinting"): it
@@ -57,7 +59,8 @@ impl SiteRules {
             4 => &mut self.dark,
             5 => &mut self.tab_fullscreen,
             6 => &mut self.hide_screen,
-            _ => &mut self.theme,
+            7 => &mut self.theme,
+            _ => &mut self.own_colours,
         }
     }
 }
@@ -70,7 +73,7 @@ pub fn line(all: &BTreeMap<String, SiteRules>) -> String {
         if host.contains([' ', '|', ':', '"']) {
             continue;
         }
-        let flags: String = [(r.copy, 'c'), (r.paste, 'p'), (r.awake, 'a'), (r.no_hold, 'h'), (r.dark, 'd'), (r.theme, 't'), (r.tab_fullscreen, 'f'), (r.hide_screen, 's')].into_iter().filter_map(|(on, c)| on.then_some(c)).collect();
+        let flags: String = [(r.copy, 'c'), (r.paste, 'p'), (r.awake, 'a'), (r.no_hold, 'h'), (r.dark, 'd'), (r.theme, 't'), (r.tab_fullscreen, 'f'), (r.hide_screen, 's'), (r.own_colours, 'o')].into_iter().filter_map(|(on, c)| on.then_some(c)).collect();
         let agent = AGENTS.iter().find(|a| !a.0.is_empty() && a.0 == r.agent).map_or("-", |a| a.0);
         let (lat, lon, zone) = PLACES.iter().find(|p| p.0 == r.place).map_or(("-", "-", "-"), |p| (p.1, p.2, p.3));
         out.push_str(&format!(" {host}|{flags}|{agent}|{lat}|{lon}|{zone}"));
@@ -115,17 +118,21 @@ impl Web {
         let full = n == 5;
         // turned on, a feature takes hold in the page as it is; turned off, it takes a fresh page to be gone
         let was = *self.rules_here().switch(n);
-        // the two darks do not go together: turning one on takes the other off, and a fresh page to be rid of it
-        let other = match n {
-            4 => Some(7),
-            7 => Some(4),
-            _ => None,
+        // the two darks do not go together, nor theme colours with the page's own: turning one on takes the others off,
+        // and a fresh page to be rid of them
+        let others: &[usize] = match n {
+            4 => &[7],
+            7 => &[4, 8],
+            8 => &[7],
+            _ => &[],
         };
-        let swaps = !was && other.is_some_and(|o| *self.rules_here().switch(o));
-        self.change_site((was && !full) || swaps, |r| {
+        let mut rules = self.rules_here();
+        let swaps = !was && others.iter().any(|&o| *rules.switch(o));
+        // (keeping its own colours is for a page that may be painted now)
+        self.change_site((was && !full) || swaps || n == 8, |r| {
             *r.switch(n) ^= true;
-            if let Some(o) = other.filter(|_| swaps) {
-                *r.switch(o) = false;
+            if swaps {
+                others.iter().for_each(|&o| *r.switch(o) = false);
             }
         });
         if let Some(name) = FEATURES.get(n).copied().flatten().filter(|_| !was && !swaps && self.site_here().is_some()) {

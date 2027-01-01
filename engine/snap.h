@@ -10,7 +10,9 @@ static void snap(void)
     GBytes *bytes = NULL;
     int w = 0, h = 0;
     WPEBuffer *buffer = sharing && shown ? g_hash_table_lookup(held, GINT_TO_POINTER(last_handed)) : NULL;
-    if (buffer && view_of(buffer) == shown->view) {
+    if (shown && shown->down) {
+        /* (the page saying that the site's crashed is no picture of the site) */
+    } else if (buffer && view_of(buffer) == shown->view) {
         bytes = wpe_buffer_import_to_pixels(buffer, NULL);
         w = wpe_buffer_get_width(buffer);
         h = wpe_buffer_get_height(buffer);

@@ -23,6 +23,9 @@ mod shield;
 mod sites;
 mod sound;
 mod store;
+mod import;
+mod passwords;
+mod wallet;
 mod sync;
 mod tabs;
 mod pinned;
@@ -133,6 +136,7 @@ pub fn file_address(path: &std::path::Path) -> String {
 enum Ask {
     History,
     Bookmark { url: String, title: String },
+    Password { item: zbus::zvariant::OwnedObjectPath, name: String },
 }
 
 /// What was typed into the address field, as an address: a page, or a search for it.
@@ -265,6 +269,8 @@ struct Web {
     accent: Option<[u8; 3]>,
     /// the theme's ground, ink and accent, as the engine was last told
     palette: Option<[u8; 9]>,
+    /// whether the engine was told to paint every page with them
+    painting: Option<bool>,
     zooms: zoom::Zooms,
     /// wheel turned with Ctrl, not yet a step of zoom
     wheel: f32,
@@ -295,11 +301,12 @@ struct Web {
     shield: shield::Shield,
     phones: sync::Phones,
     ask: Option<Ask>,
+    passwords: passwords::Passwords,
 }
 
 impl Default for Web {
     fn default() -> Web {
-        Web { nt_born: Default::default(), thumbs: Default::default(), thumb_pending: None, thumb_due: None, touch_asked: Default::default(), touch: None, wallpaper: Default::default(), clock_minute: 0, phone_code: Default::default(), desk: 0, front_of: Default::default(), capture: Default::default(), extensions: Default::default(), watches: Default::default(), told_progress: None, site: false, outside: None, told_tabs: Vec::new(), covered: false, held_back: Vec::new(), ask: None, phones: Default::default(), shield: Default::default(), asked: Default::default(), downloads: Default::default(), look: Default::default(), tint: None, prefs: Default::default(), prefs_file: None, settings: Default::default(), marks_told: None, buffers: Default::default(), engine: None, engine_restarts: Vec::new(), failed: None, open: String::new(), tabs: Default::default(), page: [0.0; 4], told: (0, 0, 0.0), typing: false, want_address: false, field: String::new(), held: 0, new_title: false, store: Default::default(), offered: Vec::new(), chosen: None, list: [0.0; 4], take_chosen: false, closed: Vec::new(), menu: None, tool_held: None, show_marks: true, icons: Default::default(), copied: None, clipping: None, noted: Default::default(), notice: None, hint: None, sound: Default::default(), pip: None, pip_asked: None, pasting: None, pasted: None, accent: None, palette: None, zooms: Default::default(), wheel: 0.0, target: Default::default(), menu_wanted: false, right_at: [0.0; 2], find: None, page_full: false, window_full: false, full_changed: false, in_new_tab: false }
+        Web { nt_born: Default::default(), thumbs: Default::default(), thumb_pending: None, thumb_due: None, touch_asked: Default::default(), touch: None, wallpaper: Default::default(), clock_minute: 0, phone_code: Default::default(), desk: 0, front_of: Default::default(), capture: Default::default(), extensions: Default::default(), watches: Default::default(), told_progress: None, site: false, outside: None, told_tabs: Vec::new(), covered: false, held_back: Vec::new(), ask: None, passwords: Default::default(), phones: Default::default(), shield: Default::default(), asked: Default::default(), downloads: Default::default(), look: Default::default(), tint: None, prefs: Default::default(), prefs_file: None, settings: Default::default(), marks_told: None, buffers: Default::default(), engine: None, engine_restarts: Vec::new(), failed: None, open: String::new(), tabs: Default::default(), page: [0.0; 4], told: (0, 0, 0.0), typing: false, want_address: false, field: String::new(), held: 0, new_title: false, store: Default::default(), offered: Vec::new(), chosen: None, list: [0.0; 4], take_chosen: false, closed: Vec::new(), menu: None, tool_held: None, show_marks: true, icons: Default::default(), copied: None, clipping: None, noted: Default::default(), notice: None, hint: None, sound: Default::default(), pip: None, pip_asked: None, pasting: None, pasted: None, accent: None, palette: None, painting: None, zooms: Default::default(), wheel: 0.0, target: Default::default(), menu_wanted: false, right_at: [0.0; 2], find: None, page_full: false, window_full: false, full_changed: false, in_new_tab: false }
     }
 }
 
@@ -347,13 +354,22 @@ impl Web {
             (self.typing, self.held, self.new_title) = (false, 0, true);
             return;
         }
+        // (no engine to load it: it stays as it is until there is one)
+        if self.engine.is_none() && self.failed.is_some() {
+            self.new_title = true;
+            return;
+        }
         let t = self.tabs.current();
-        t.heavy = false;
+        (t.heavy, t.crashed) = (false, false);
         let (id, wake) = (t.id, std::mem::take(&mut t.asleep).then(|| t.uri.clone()));
         match wake {
             Some(url) => {
+                // (the page that comes has the usual zoom until it is told otherwise)
+                self.tabs.current().zoom = 0;
                 self.tell(format_args!("open {id}"));
-                self.tell(format_args!("load {url}"));
+                if !url.is_empty() {
+                    self.tell(format_args!("load {url}"));
+                }
             }
             None => self.tell(format_args!("show {id}")),
         }
@@ -478,37 +494,76 @@ impl Web {
         }
     }
 
-    /// The engine died (WebKit itself may fall, for one on reload): it is started again and every page is left asleep, so
-    /// that the one in front, and each other when shown, loads again from its address. Three deaths in a minute are given up.
-    fn restart_engine(&mut self) {
-        let now = std::time::Instant::now();
-        self.engine_restarts.retain(|t| now.duration_since(*t).as_secs() < 60);
-        let waker = self.asked.waker.clone();
-        let Some(waker) = waker.filter(|_| self.engine_restarts.len() < 3) else {
-            self.failed = Some("The engine stopped".into());
-            return;
-        };
-        self.engine_restarts.push(now);
-        // (the new engine knows nothing: the size of the page, the zoom and the marks are told again)
+    /// What was told to the engine, or waited for from it, is gone with it. Every page is left asleep, to be loaded from
+    /// its address when shown; the one in front says that it crashed and waits to be asked.
+    fn lose_engine(&mut self) {
         (self.told, self.marks_told, self.told_progress) = ((0, 0, 0.0), None, None);
-        let ids: Vec<u32> = self.tabs.all().filter(|t| t.own.is_none() && !t.uri.is_empty()).map(|t| t.id).collect();
+        (self.accent, self.palette, self.painting) = (None, None, None);
+        let front = self.tabs.peek().map(|t| t.id);
+        let ids: Vec<u32> = self.tabs.all().filter(|t| t.id != 0 && t.own.is_none()).map(|t| t.id).collect();
         for id in ids {
             self.asked.forget(id);
             self.drop_shared(id);
+            self.tab_sounds(id, false);
             if let Some(t) = self.tabs.get(id) {
-                (t.asleep, t.memory, t.loading, t.frame, t.full) = (true, 0, false, None, false);
+                // (one that was asleep already was not lost: it wakes as it would have)
+                t.crashed |= !t.asleep && Some(id) == front;
+                (t.asleep, t.memory, t.loading, t.frame, t.full, t.zoom, t.back, t.forward) = (true, 0, false, None, false, 0, false, false);
             }
         }
+        self.buffers.renew();
+        self.held_back.clear();
+        self.shield.renew();
+        self.downloads.interrupted();
+        (self.pip, self.pip_asked, self.thumb_pending, self.thumb_due, self.clipping) = (None, None, None, None, None);
+        (self.capture.asked, self.find, self.menu_wanted, self.held) = (None, None, false, 0);
+        if std::mem::take(&mut self.page_full) {
+            self.full_changed = true;
+        }
+    }
+
+    /// The engine died (WebKit itself may fall, for one on reload): it is started again, at most three times a minute,
+    /// so that a page or a setting that brings it down cannot keep it going round.
+    fn restart_engine(&mut self) {
+        self.lose_engine();
+        let now = std::time::Instant::now();
+        self.engine_restarts.retain(|t| now.duration_since(*t).as_secs() < 60);
+        if self.engine_restarts.len() >= 3 {
+            self.failed = Some("The engine keeps stopping".into());
+            return;
+        }
+        self.engine_restarts.push(now);
+        self.start_engine_again();
+    }
+
+    fn start_engine_again(&mut self) {
+        let Some(waker) = self.asked.waker.clone() else {
+            self.failed = Some("The engine stopped".into());
+            return;
+        };
         match Engine::start(waker) {
             Ok(e) => {
                 self.engine = Some(e);
                 self.failed = None;
+                self.shield.sync(self.prefs.block_ads, &self.prefs.unblocked);
                 self.tell_shield();
                 self.tell_sites();
                 self.tell_language();
-                self.shown_changed();
+                // (a page of the browser's own needs no asking; a site waits for it)
+                if self.in_own_page() {
+                    self.shown_changed();
+                }
             }
             Err(why) => self.failed = Some(why),
+        }
+    }
+
+    /// "Try again" after the engine was given up: the user's own asking, so the count begins anew.
+    fn retry_engine(&mut self) {
+        self.engine_restarts.clear();
+        self.start_engine_again();
+        if self.engine.is_some() {
+            self.shown_changed();
         }
     }
 
@@ -633,6 +688,13 @@ impl Web {
             let id = t.id;
             self.tell(format_args!("open {id}"));
             self.new_title = true;
+        }
+        // a tab whose page is not there (crashed, or put to sleep) gets one first
+        let t = self.tabs.current();
+        if std::mem::take(&mut t.asleep) {
+            (t.heavy, t.crashed, t.zoom) = (false, false, 0);
+            let id = t.id;
+            self.tell(format_args!("open {id}"));
         }
         // going elsewhere is "no" to whatever the page was asking
         let asking = self.tabs.current().id;
@@ -763,6 +825,7 @@ impl Web {
         let mut weighed = false;
         let mut snapped = None;
         let (mut picks, mut checks) = (Vec::new(), Vec::new());
+        let mut forms = Vec::new();
         let (mut fulls, mut pips, mut sounds, mut page_texts, mut marked) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         while let Ok(s) = e.said.try_recv() {
             heard = true;
@@ -880,6 +943,7 @@ impl Web {
                 Said::PipPlays(tab, playing, video) => pips.push((tab, Some((playing, video)))),
                 Said::PipEnd(tab) => pips.push((tab, None)),
                 Said::Audio(tab, on) => sounds.push((tab, on)),
+                Said::Login(tab, what) => forms.push((tab, what)),
                 Said::Snapped(w, h) => snapped = Some((e.snapshot(), w, h)),
                 Said::Picked(tab, picked) => picks.push((tab, picked)),
                 Said::Checked(n, text) => checks.push((n, text)),
@@ -930,6 +994,9 @@ impl Web {
         }
         for (tab, on) in fulls {
             self.page_says_full(tab, on);
+        }
+        for (tab, what) in forms {
+            self.form_said(tab, &what);
         }
         for (tab, on) in sounds {
             self.tab_sounds(tab, on);
@@ -984,6 +1051,8 @@ impl Web {
             }
             cmd::BACK => self.tell(format_args!("back")),
             cmd::FORWARD => self.tell(format_args!("forward")),
+            // (no page to reload: it is loaded from its address)
+            cmd::RELOAD | cmd::HARD_RELOAD if self.tabs.current().asleep => self.shown_changed(),
             cmd::RELOAD => {
                 let what = if self.tabs.current().loading { "stop" } else { "reload" };
                 self.tell(format_args!("{what}"));
@@ -1087,6 +1156,7 @@ impl Web {
                 self.icons.forget_all_but(marked.chain(self.tabs.all().map(|t| t.uri.as_str())));
                 self.thumbs.clear();
             }
+            Ask::Password { item, .. } => self.passwords.delete(item),
             Ask::Bookmark { url, title } => {
                 if self.store.bookmarked(&url) {
                     self.store.toggle_bookmark(&url, &title);
@@ -1100,6 +1170,7 @@ impl Web {
         let (title, message, action) = match &ask {
             Ask::History => ("Clear the history?", "The pages visited, the sizes of sites and their icons are forgotten.".to_string(), "Clear"),
             Ask::Bookmark { url, title } => ("Remove this bookmark?", named(title, url), "Remove"),
+            Ask::Password { name, .. } => ("Remove this password?", name.clone(), "Remove"),
         };
         if let Some(yes) = design::confirm(ui, [0.0, 0.0, size[0], size[1]], title, &message, action) {
             self.ask = None;
@@ -1220,6 +1291,7 @@ impl App for Web {
             }
         }
         self.asked.waker = Some(waker.clone());
+        self.passwords.waker = Some(waker.clone());
         self.shield.waker = Some(waker.clone());
         self.shield.sync(self.prefs.block_ads, &self.prefs.unblocked);
         match Engine::start(waker.clone()) {
@@ -1314,6 +1386,7 @@ impl App for Web {
         self.take_capture(host);
         host.redraw |= self.shield.take();
         host.redraw |= self.take_phone();
+        host.redraw |= self.take_passwords(host);
         self.shield.sync(self.prefs.block_ads, &self.prefs.unblocked);
         self.tell_shield();
         if let Some(line) = self.asked.chosen() {
@@ -1561,7 +1634,7 @@ impl App for Web {
             _ => 0,
         };
         // an open menu keeps the pointer from the page (a release still ends what was held there)
-        if (self.menu.is_some() || self.look.is_open() || at.is_some() && (self.asked_here().is_some() || self.downloads.over(ev.pos) || self.shield.over(ev.pos) || self.noted.over(ev.pos) || self.phone_code.over(ev.pos))) && !matches!(ev.kind, PointerKind::Release { .. }) {
+        if (self.menu.is_some() || self.look.is_open() || at.is_some() && (self.asked_here().is_some() || self.downloads.over(ev.pos) || self.shield.over(ev.pos) || self.noted.over(ev.pos) || self.passwords.over(ev.pos) || self.phone_code.over(ev.pos))) && !matches!(ev.kind, PointerKind::Release { .. }) {
             return false;
         }
         if let Some(r) = self.find.as_ref().map(|f| f.rect) {
@@ -1732,6 +1805,13 @@ impl App for Web {
             self.tell(format_args!("palette {} {} {} {} {} {} {} {} {}", p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8]));
         }
 
+        // (after the colours themselves: pages are painted with them)
+        let paint = self.prefs.dark_pages && ui.dark;
+        if self.painting != Some(paint) && self.engine.is_some() {
+            self.painting = Some(paint);
+            self.tell(format_args!("paint {}", u8::from(paint)));
+        }
+
         // the page
         self.page = [0.0, top, w, (h - top).max(1.0)];
         host.redraw |= (shared.is_some() && above != top) || shared.is_some() != self.tabs.peek().is_some_and(|t| t.shared.is_some());
@@ -1746,7 +1826,7 @@ impl App for Web {
             self.tell(format_args!("marks {} {}", u8::from(marks.0), u8::from(marks.1)));
         }
         // the list of downloads lies over the page: what is under it hears nothing
-        let under = (self.downloads.over(ui.mouse) || self.shield.over(ui.mouse) || self.look.is_open()).then(|| popmenu::shield(ui));
+        let under = (self.downloads.over(ui.mouse) || self.shield.over(ui.mouse) || self.passwords.over(ui.mouse) || self.look.is_open()).then(|| popmenu::shield(ui));
         let foreign = t.shared.filter(|_| host.dmabuf && self.failed.is_none()).and_then(|(n, serial)| Some((self.buffers.show(n)?, serial)));
         let covered = foreign.is_some();
         if let Some((buffer, serial)) = foreign {
@@ -1762,6 +1842,18 @@ impl App for Web {
         }
         match (&t.frame, &self.failed) {
             _ if covered => {}
+            _ if t.crashed && self.failed.is_none() => {
+                ui.fill(self.page, 0.0, c.bar, 1.0);
+                let middle = top + (h - top) / 2.0;
+                for (i, line) in [tr("This page crashed"), tr("The engine stopped while it was open. Press to load it again.")].iter().enumerate() {
+                    ui.text_raw(w / 2.0, middle - 12.0 + i as f32 * 26.0, line, if i == 0 { 17.0 } else { 13.5 }, i == 0, ink, 0.8, Align::Center);
+                }
+                if ui.click && ui.hit(self.page) {
+                    ui.click = false;
+                    self.shown_changed();
+                    host.redraw = true;
+                }
+            }
             _ if t.heavy => {
                 ui.fill(self.page, 0.0, c.bar, 1.0);
                 let said = tr("This tab was put to sleep: it took too much memory. Press to load it again.");
@@ -1785,9 +1877,17 @@ impl App for Web {
             _ if t.own == Some(tabs::Own::NewTab) => self.new_tab_page(ui, self.page, c, host),
             (_, Some(why)) => {
                 ui.fill(self.page, 0.0, c.bar, 1.0);
-                for (i, line) in [why.as_str(), "Memrium Web is a prototype; see web/WEB.md"].iter().enumerate() {
+                // (given up after deaths: the user may ask once more; an engine never started is not one to ask)
+                let again = !self.engine_restarts.is_empty();
+                let below = if again { "Press to try again" } else { "Memrium Web is a prototype; see web/WEB.md" };
+                for (i, line) in [why.as_str(), below].iter().enumerate() {
                     let line = fit(ui, line, 13.0, i == 0, w - 40.0);
                     ui.text_raw(w / 2.0, h * 0.45 + i as f32 * 22.0, &line, 13.0, i == 0, ink, 0.8, Align::Center);
+                }
+                if again && ui.click && ui.hit(self.page) {
+                    ui.click = false;
+                    self.retry_engine();
+                    host.redraw = true;
                 }
             }
             (_, None) if self.out_in_pip() => {
@@ -1838,6 +1938,7 @@ impl App for Web {
         self.look_card(ui, size, host);
         self.shield_panel(ui, w, top, host);
         self.script_question(ui, w, top, host);
+        self.password_card(ui, w, top, host);
         if let (Some(held), Some(menu)) = (held, &mut self.menu) {
             // (a page on a surface of its own cannot be blurred from here: glass over it would be see-through and unreadable)
             menu.solid = covered;
@@ -2357,6 +2458,83 @@ mod window_tests {
                 r.shot(&format!("panel-{name}-{look}.png"));
             }
         }
+    }
+
+    /// Without an engine: what one that dies leaves behind, and the end of restarting it.
+    #[test]
+    fn a_dead_engine_leaves_the_front_tab_saying_so_and_is_given_up() {
+        let mut r = Rig::new(true, Sheet::memrium());
+        r.app.prefs_file = None;
+        let behind = r.app.tabs.current().id;
+        let front = r.app.tabs.add();
+        r.app.tabs.current().uri = "https://example.com/".into();
+        r.app.tabs.current().zoom = 125;
+        r.app.downloads.begun(1, "/tmp/a".into());
+        r.app.engine_restarts = vec![std::time::Instant::now(); 3];
+        r.app.restart_engine();
+        assert!(r.app.engine.is_none() && r.app.failed.is_some());
+        assert!(r.app.downloads.progress().is_none());
+        let t = r.app.tabs.get(front).unwrap();
+        assert!(t.crashed && t.asleep && t.zoom == 0);
+        let t = r.app.tabs.get(behind).unwrap();
+        assert!(!t.crashed && t.asleep);
+        // switching tabs with no engine loads nothing and forgets nothing
+        r.app.tabs.at = 0;
+        r.app.shown_changed();
+        assert!(r.app.tabs.current().asleep);
+        r.settle();
+        r.shot("engine-given-up.png");
+        r.app.failed = None;
+        r.app.tabs.at = 1;
+        r.settle();
+        r.shot("engine-crashed-tab.png");
+    }
+
+    /// With the real engine, which is killed (`cargo test -p memrium-web -- --ignored engine_is_killed`; XDG_DATA_HOME,
+    /// XDG_CACHE_HOME and XDG_RUNTIME_DIR must point at scratch folders, MEMRIUM_WEB_ENGINE at the engine).
+    #[test]
+    #[ignore]
+    fn an_engine_is_killed_and_the_tabs_come_back() {
+        assert!(std::env::var_os("XDG_DATA_HOME").is_some() && std::env::var_os("XDG_CACHE_HOME").is_some(), "scratch folders only");
+        let mut r = Rig::new(true, Sheet::memrium());
+        r.app.prefs_file = None;
+        r.app.asked.waker = Some(Waker::detached());
+        r.app.tabs = Default::default();
+        r.app.start_engine_again();
+        assert!(r.app.engine.is_some(), "{:?}", r.app.failed);
+        let wait = |r: &mut Rig, done: &dyn Fn(&Web) -> bool| {
+            for _ in 0..600 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                r.app.take();
+                r.frame();
+                if done(&r.app) {
+                    return;
+                }
+            }
+            panic!("timed out");
+        };
+        let page = "data:text/html,<title>Kept</title><body>hello";
+        r.app.new_tab(page);
+        wait(&mut r, &|a| a.tabs.peek().is_some_and(|t| t.title == "Kept" && !t.loading && t.frame.is_some()));
+        for death in 1..=4 {
+            let pid = r.app.engine.as_ref().unwrap().pid();
+            // SAFETY: our own child, not yet waited for
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            wait(&mut r, &|a| a.engine.as_ref().is_none_or(|e| e.pid() != pid));
+            if death == 4 {
+                break;
+            }
+            assert!(r.app.tabs.peek().is_some_and(|t| t.crashed && t.asleep && t.uri == page));
+            r.settle();
+            r.shot("killed.png");
+            r.click([W as f32 / 2.0, H as f32 / 2.0]);
+            wait(&mut r, &|a| a.tabs.peek().is_some_and(|t| !t.crashed && !t.loading && t.frame.is_some()));
+        }
+        assert!(r.app.engine.is_none() && r.app.failed.is_some(), "the fourth in a minute is given up");
+        r.settle();
+        r.click([W as f32 / 2.0, H as f32 / 2.0]);
+        assert!(r.app.engine.is_some() && r.app.failed.is_none(), "tried again when asked");
+        wait(&mut r, &|a| a.tabs.peek().is_some_and(|t| !t.loading && t.frame.is_some()));
     }
 
     #[test]
