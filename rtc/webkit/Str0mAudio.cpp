@@ -107,6 +107,12 @@ Str0mIncomingAudio::Str0mIncomingAudio(String&& trackId)
         auto* buffer = gst_sample_get_buffer(sample.get());
         auto time = MediaTime(GST_TIME_AS_USECONDS(GST_BUFFER_PTS(buffer)), G_USEC_PER_SEC);
         auto bytes = gst_buffer_get_size(buffer);
+        // WebKit's player keeps the times of what is not a capture, and these count from this pipeline's start: it
+        // would take them for long past and play nothing. Without times it plays one after the other, as they come.
+        auto untimed = adoptGRef(gst_buffer_copy(buffer));
+        GST_BUFFER_PTS(untimed.get()) = GST_CLOCK_TIME_NONE;
+        GST_BUFFER_DTS(untimed.get()) = GST_CLOCK_TIME_NONE;
+        sample = adoptGRef(gst_sample_new(untimed.get(), gst_sample_get_caps(sample.get()), nullptr, nullptr));
         GStreamerAudioData frames(WTF::move(sample));
         GStreamerAudioStreamDescription description(frames.getAudioInfo());
         self.audioSamplesAvailable(time, frames, description, bytes / description.getInfo().bpf);

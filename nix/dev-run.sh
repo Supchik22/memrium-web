@@ -19,6 +19,8 @@ cat > "$WPE_DEV/engine-run" <<RUN
 #!/usr/bin/env bash
 . "$WPE_DEV/engine.env"
 export MEMRIUM_WEB_SHARE_NET=1
+# what calls do, in the terminal (addresses included)
+export MEMRIUM_WEB_RTC_LOG=1
 exec "$engine" "\$@"
 RUN
 chmod +x "$WPE_DEV/engine-run"

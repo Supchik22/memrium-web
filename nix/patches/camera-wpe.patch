@@ -1,4 +1,6 @@
-WPE: look for cameras through the portal, as the GTK port does (upstream gives an empty list).
+Cameras in WPE: look for them through the portal, as the GTK port does (upstream gives an empty list);
+give the portal seconds to answer, not 10 ms; read the frame size of an MJPEG camera;
+and do not leave a muted camera preview paused for ever.
 
 --- a/Source/WebCore/platform/mediastream/gstreamer/PipeWireCaptureDeviceManager.cpp	2027-01-01 15:14:34.929497798 +0200
 +++ b/Source/WebCore/platform/mediastream/gstreamer/PipeWireCaptureDeviceManager.cpp	2027-01-01 15:14:34.946765867 +0200
@@ -13,3 +15,40 @@ WPE: look for cameras through the portal, as the GTK port does (upstream gives a
      if (!m_pipewireDeviceProvider || !gstObjectHasProperty(GST_OBJECT_CAST(m_pipewireDeviceProvider.get()), "fd"_s)) {
          GST_WARNING("PipeWire Device Provider is missing or too old. Please install PipeWire >= 0.3.64.");
          callback();
+--- a/Source/WebCore/platform/mediastream/gstreamer/DesktopPortal.cpp
++++ b/Source/WebCore/platform/mediastream/gstreamer/DesktopPortal.cpp
+@@ -39,7 +39,7 @@
+ 
+ namespace WebCore {
+ 
+-static const Seconds s_dbusCallTimeout = 10_ms;
++static const Seconds s_dbusCallTimeout = 5_s;
+ 
+ static GRefPtr<GDBusProxy> createDBusProxy(ASCIILiteral interfaceName)
+ {
+--- a/Source/WebCore/platform/graphics/gstreamer/GStreamerCommon.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/GStreamerCommon.cpp
+@@ -209,7 +209,8 @@
+ 
+ std::optional<FloatSize> getVideoResolutionFromCaps(const GstCaps* caps)
+ {
+-    if (!doCapsHaveType(caps, GST_VIDEO_CAPS_TYPE_PREFIX)) {
++    // MJPEG cameras describe their frames as image/jpeg, with a width and a height like any video.
++    if (!doCapsHaveType(caps, GST_VIDEO_CAPS_TYPE_PREFIX) && !doCapsHaveType(caps, "image/jpeg"_s)) {
+         GST_WARNING("Failed to get the video resolution, these are not a video caps");
+         return std::nullopt;
+     }
+--- a/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
+@@ -1247,6 +1247,11 @@
+     m_url = URL { cleanURLString };
+     GST_INFO_OBJECT(pipeline(), "Load %s", m_url.string().utf8().data());
+     g_object_set(m_pipeline.get(), "uri", m_url.string().utf8().data(), nullptr);
++
++    // A muted, not yet visible player may have been suspended before its address said it plays a
++    // live stream. Live streams are never suspended, so nothing would take that back later.
++    if (isMediaStreamPlayer())
++        m_isSuspended = false;
+ }
+ 
+ static void setSyncOnClock(GstElement* element, bool sync)

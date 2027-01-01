@@ -43,6 +43,13 @@
 
 namespace WebCore {
 
+// what the page asks for, beside what the library says of it (web/rtc/src/lib.rs)
+static void note(const char* what)
+{
+    if (g_getenv("MEMRIUM_WEB_RTC_LOG"))
+        WTFLogAlways("memrium-rtc: page: %s", what);
+}
+
 // RFC 8839: candidate:foundation component transport priority address port typ type [name value]...
 // (WebKit takes this from its backend)
 std::optional<RTCIceCandidateFields> parseIceCandidateSDP(const String& sdp)
@@ -143,13 +150,14 @@ private:
 
     bool replaceTrack(RTCRtpSender&, MediaStreamTrack* track) final
     {
+        note(!track ? "replaceTrack none" : m_video ? "replaceTrack video" : "replaceTrack audio");
         if (!m_connection->isOpen())
             return false;
         m_connection->outgoing(m_number, m_video).setTrack(track ? RefPtr { &track->privateTrack() } : nullptr);
         return true;
     }
     RTCRtpSendParameters getParameters() const final { return { }; }
-    void setParameters(const RTCRtpSendParameters&, DOMPromiseDeferred<void>&& promise) final { promise.reject(ExceptionCode::NotSupportedError); }
+    void setParameters(const RTCRtpSendParameters&, DOMPromiseDeferred<void>&& promise) final { note("setParameters (refused)"); promise.reject(ExceptionCode::NotSupportedError); }
     std::unique_ptr<RTCDTMFSenderBackend> createDTMFBackend() final { return nullptr; }
     Ref<RTCRtpTransformBackend> rtcRtpTransformBackend() final { return Str0mTransformBackend::create(RTCRtpTransformBackend::Side::Sender, m_video); }
     void setMediaStreamIds(const FixedVector<String>&) final { }
@@ -199,7 +207,7 @@ private:
     String mid() final { return m_connection->trackMid(m_number); }
     void stop() final { m_connection->stopOutgoing(m_number); m_stopped = true; }
     bool stopped() const final { return m_stopped; }
-    ExceptionOr<void> setCodecPreferences(const Vector<RTCRtpCodec>&) final { return { }; }
+    ExceptionOr<void> setCodecPreferences(const Vector<RTCRtpCodec>&) final { note("setCodecPreferences (ignored)"); return { }; }
 
     const Ref<Str0mConnection> m_connection;
     const uint32_t m_number;
@@ -216,6 +224,7 @@ public:
         , m_connection(Str0mConnection::create(*this))
         , m_transport(Str0mTransportState::create())
     {
+        note("new RTCPeerConnection");
     }
 
     ~Str0mPeerConnectionBackend() { m_connection->close(); }
@@ -265,6 +274,7 @@ private:
 
     ExceptionOr<Ref<RTCRtpSender>> addTrack(MediaStreamTrack& track, FixedVector<String>&& streamIds) final
     {
+        note(track.kind() == "video"_s ? "addTrack video" : "addTrack audio");
         // a track the other side's offer brought and that sends nothing of ours yet takes it
         Ref connection = m_peerConnection.get();
         for (auto& transceiver : connection->currentTransceivers()) {
@@ -385,12 +395,15 @@ private:
 
     void needsNegotiation() { markAsNeedingNegotiation(++m_wanted); }
 
-    void close() final { m_connection->close(); }
+    void close() final { note("close"); m_connection->close(); }
     void doStop() final { m_connection->close(); }
 
     void doCreateOffer(RTCOfferOptions&&) final
     {
         auto offer = m_connection->offer();
+        // asked again with nothing new (Meet does, once connected): the last one still says how things are
+        if (offer.isNull())
+            offer = m_lastOffer;
         if (offer.isNull()) {
             createOfferFailed(Exception { ExceptionCode::OperationError, "Nothing to offer: add a track or a data channel first"_s });
             return;
@@ -504,6 +517,7 @@ private:
     ExceptionOr<Ref<RTCRtpTransceiver>> added(const String& kind, RefPtr<MediaStreamTrack>&& track, const RTCRtpTransceiverInit& init)
     {
         bool video = kind == "video"_s;
+        note(video ? "addTransceiver video" : "addTransceiver audio");
         auto number = m_connection->addTrack(video, init.streams.isEmpty() ? String() : init.streams[0]->id());
         RefPtr<RTCRtpTransceiver> transceiver = number ? newTransceiver(*number, video, WTF::move(track)) : nullptr;
         if (!transceiver)
@@ -564,8 +578,8 @@ private:
         callback(std::optional<DescriptionStates> { });
     }
 
-    void restartIce() final { }
-    bool setConfiguration(MediaEndpointConfiguration&&) final { return true; }
+    void restartIce() final { note("restartIce (ignored)"); }
+    bool setConfiguration(MediaEndpointConfiguration&&) final { note("setConfiguration (ignored)"); return true; }
     void gatherDecoderImplementationName(Function<void(String&&)>&& callback) final { callback({ }); }
     // (an empty report: sites read what is there)
     static void emptyStats(DeferredPromise& promise) { promise.resolve<IDLInterface<RTCStatsReport>>(RTCStatsReport::create([](auto&) { })); }

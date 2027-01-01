@@ -252,7 +252,7 @@ In the browser itself:
 - [ ] Tearing a tab off into a window.
 - [ ] A page that hangs (only one that dies is noticed), and a hung engine.
 
-## WebRTC: our own backend inside WebKit (chosen 2026-12-30, not started)
+## WebRTC: our own backend inside WebKit (chosen 2026-12-30, works 2027-01-01)
 Chosen over waiting for LibWebRTC in WPE 2.56 (~March 2027), building the unfinished GstWebRTC
 (`-DUSE_GSTREAMER_WEBRTC=ON`) and a script bridge without rebuilding WebKit.
 
@@ -266,11 +266,17 @@ Chosen over waiting for LibWebRTC in WPE 2.56 (~March 2027), building the unfini
   browser: `dev-build.sh` + `dev-engine.sh`, then `dev-run.sh` starts the browser with it. Sound is Opus, video VP8
   (GStreamer in `web/rtc/webkit/Str0mAudio.cpp`, str0m carries the frames, PLI asks for keyframes). Also
   `addTrack`, `addTransceiver`, `replaceTrack`, connection states, renegotiation. Tried with a WebAudio tone and a
-  canvas, **not** with a microphone or camera, and on no real site. WebKit's changes:
-  `web/nix/patches/webrtc-str0m.patch`.
-  Missing: echo cancelling, bandwidth estimation (video at a fixed 1.5 Mbit/s), STUN/TURN, simulcast, screen
-  sharing, statistics (empty), VP9/H264/AV1, `removeTrack`, `.local` candidates; a disabled video track freezes the
-  other side's picture instead of turning it black. A full clean nix-build of WebKit has not been run.
+  canvas, then with a real microphone and camera.
+- **Google Meet works (2027-01-01):** a call with Brave on the other side, sound and video both ways. What it took:
+  incoming sound without timestamps (with them `<audio>` played silence), only Opus and VP8 offered (offered more,
+  Meet sent a codec nothing decodes), and in WebKit (`web/nix/patches/camera-wpe.patch`) 5 s instead of 10 ms for
+  the camera portal, the frame size of an MJPEG camera, and a muted camera preview no longer suspended for ever.
+- WebKit's changes: `web/nix/patches/webrtc-str0m.patch` and `camera-wpe.patch`. `MEMRIUM_WEB_RTC_LOG=1` logs the
+  descriptions, states and what arrives.
+  Missing: echo cancelling, autoplay for call sites, the speaker list, bandwidth estimation (video at a fixed
+  1.5 Mbit/s), STUN/TURN, simulcast, screen sharing, statistics (empty), VP9/H264/AV1, `removeTrack`, `.local`
+  candidates; a disabled video track freezes the other side's picture instead of turning it black. A full clean
+  nix-build of WebKit has not been run.
 - **Network for trying** (`MEMRIUM_WEB_SHARE_NET=1`, set by `dev-run.sh`, off otherwise): the web processes keep the
   host's network. The sandbox otherwise stays. To be replaced by sockets from the network process.
 - **The web process has no network** (bubblewrap `--unshare-net`). Chosen way (2027-01-01): the sandbox stays; the
@@ -280,7 +286,6 @@ Chosen over waiting for LibWebRTC in WPE 2.56 (~March 2027), building the unfini
   which is enough for two peers on one test page.
 - Steps: (1) an incremental WebKit build in a directory of its own (the nix recipe rebuilds everything, ~1 h 50 min);
   (2) data channel between two pages; (3) audio call on a test page; (4) video; (5) real sites.
-- Needed beside it: the browser asking for camera and microphone, and why the engine sees no camera.
 - Cost: our patch has to be carried over every WebKit update.
 
 ## Wanted (2027-01-01)

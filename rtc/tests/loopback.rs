@@ -139,3 +139,51 @@ fn pictures_arrive_and_a_keyframe_is_asked_for() {
     }
     assert!(arrived && asked, "arrived {arrived}, asked {asked}");
 }
+
+/// What a page does while its offer is on the way: more channels and tracks. The answer must still be taken.
+#[test]
+fn things_made_while_an_offer_waits() {
+    let (a, from_a) = peer();
+    let (b, from_b) = peer();
+    // before the first answer: a channel that the first offer does not have
+    let first = a.channel("first").unwrap();
+    let answer = b.accept(&a.offer().unwrap()).unwrap();
+    let early = a.channel("early").unwrap();
+    a.answer(&answer).unwrap();
+    // while a second offer waits: one more channel and one more track
+    let one = a.audio_track(None).unwrap();
+    let answer = b.accept(&a.offer().unwrap()).unwrap();
+    let late = a.channel("late").unwrap();
+    let two = a.audio_track(None).unwrap();
+    a.answer(&answer).unwrap();
+
+    let mut open = Vec::new();
+    while open.len() < 3 {
+        open.push(wait(&from_a, |n| match n {
+            Notice::ChannelOpen { channel, .. } => Some(channel),
+            _ => None,
+        }));
+    }
+    open.sort();
+    assert_eq!(open, vec![first, early, late]);
+    // an answer again (to a page's unchanged offer) is no error
+    a.answer(&answer).unwrap();
+    // the track added meanwhile is in the next offer
+    let third = a.offer().unwrap();
+    assert_eq!(third.matches("m=audio").count(), 2, "{third}");
+    a.answer(&b.accept(&third).unwrap()).unwrap();
+    assert_ne!(a.track_mid(one).unwrap(), a.track_mid(two).unwrap());
+    drop(from_b);
+}
+
+/// Offered more than the engine decodes, the other side picks it and no picture is ever shown.
+#[test]
+fn only_what_is_decoded_is_offered() {
+    let (a, _told) = peer();
+    a.video_track(None).unwrap();
+    let offer = a.offer().unwrap();
+    assert!(offer.contains("VP8/90000"), "{offer}");
+    for other in ["VP9/", "H264/", "H265/", "AV1/"] {
+        assert!(!offer.contains(other), "{other} offered:\n{offer}");
+    }
+}

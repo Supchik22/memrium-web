@@ -43,6 +43,15 @@ pub enum Notice {
 
 type Reply<T> = Sender<Result<T, String>>;
 
+/// `MEMRIUM_WEB_RTC_LOG=1`: what is asked and what fails, on stderr. Descriptions (with addresses) are in it.
+macro_rules! log {
+    ($($what:tt)*) => {
+        if std::env::var_os("MEMRIUM_WEB_RTC_LOG").is_some() {
+            eprintln!("memrium-rtc: {}", format_args!($($what)*));
+        }
+    };
+}
+
 enum Command {
     Packet { local: SocketAddr, source: SocketAddr, data: Vec<u8> },
     Offer(Reply<String>),
@@ -67,7 +76,13 @@ impl Peer {
     /// `loopback`: also offer 127.0.0.1 (tests, or a computer without a network).
     pub fn new(loopback: bool, notify: impl FnMut(Notice) + Send + 'static) -> Result<Peer, String> {
         let (commands, inbox) = mpsc::channel();
-        let mut rtc = Rtc::new(Instant::now());
+        // Only what the engine can decode is offered: offered more, the other side picks it (Meet sent VP9 or
+        // the like) and nothing of it is shown.
+        let mut config = Rtc::builder().clear_codecs().enable_opus(true, false).enable_vp8(true);
+        if std::env::var_os("MEMRIUM_WEB_RTC_LOG").is_some() {
+            config = config.set_stats_interval(Some(Duration::from_secs(3)));
+        }
+        let mut rtc = config.build(Instant::now());
         let stop = Arc::new(AtomicBool::new(false));
         let mut sockets = Vec::new();
         let mut candidates = Vec::new();
@@ -82,7 +97,7 @@ impl Peer {
         if sockets.is_empty() {
             return Err("no network address to connect from".into());
         }
-        let state = State { candidates, rtc, sockets, notify: Box::new(notify), channels: Vec::new(), waiting: Vec::new(), tracks: Vec::new(), new_tracks: Vec::new(), streams: Vec::new(), kinds: Vec::new(), seen: Vec::new(), pending: None, offered: None, negotiated: false };
+        let state = State { candidates, rtc, sockets, notify: Box::new(notify), channels: Vec::new(), waiting: Vec::new(), tracks: Vec::new(), new_tracks: Vec::new(), streams: Vec::new(), kinds: Vec::new(), seen: Vec::new(), heard: Default::default(), pending: None, offered: None, negotiated: false, sctp: false };
         let thread = thread::spawn(move || {
             state.run(inbox);
             stop.store(true, Ordering::Relaxed);
@@ -215,10 +230,14 @@ struct State {
     kinds: Vec<MediaKind>,
     /// Video tracks a first picture has come on.
     seen: Vec<Mid>,
+    /// Frames and bytes by track, for the log.
+    heard: std::collections::HashMap<usize, (u64, usize)>,
     /// Ours, not yet told.
     candidates: Vec<String>,
     pending: Option<SdpPendingOffer>,
     negotiated: bool,
+    /// The descriptions agreed on have data channels.
+    sctp: bool,
     /// The offer already made, while nothing was added: asked again, it is the same one.
     offered: Option<String>,
 }
@@ -236,7 +255,10 @@ impl State {
                         }
                     }
                     Ok(Output::Event(event)) => self.event(event),
-                    Err(e) => return (self.notify)(Notice::Failed(text(e))),
+                    Err(e) => {
+                        log!("failed: {e}");
+                        return (self.notify)(Notice::Failed(text(e)));
+                    }
                 }
             };
             if !self.rtc.is_alive() {
@@ -249,6 +271,7 @@ impl State {
                 Err(mpsc::RecvTimeoutError::Timeout) => self.rtc.handle_input(Input::Timeout(Instant::now())).map_err(text),
             };
             if let Err(e) = result {
+                log!("failed: {e}");
                 return (self.notify)(Notice::Failed(e));
             }
         }
@@ -265,6 +288,10 @@ impl State {
             }
             Command::Offer(reply) => {
                 let offer = self.offer();
+                match &offer {
+                    Ok(sdp) => log!("offer made:\n{sdp}"),
+                    Err(e) => log!("no offer: {e}"),
+                }
                 let made = offer.is_ok();
                 // (before the answer: whoever waits for it then has them queued ahead of what it does next)
                 if made {
@@ -274,9 +301,14 @@ impl State {
             }
             Command::Accept(offer, reply) => {
                 let answer = SdpOffer::from_sdp_string(&offer).map_err(text).and_then(|o| self.rtc.sdp_api().accept_offer(o).map_err(text));
+                match &answer {
+                    Ok(_) => log!("their offer taken"),
+                    Err(e) => log!("their offer refused: {e}\n{offer}"),
+                }
                 let made = answer.is_ok();
                 if made {
                     self.tracks_of(&offer);
+                    self.sctp |= offer.contains("m=application");
                 }
                 self.negotiated |= made;
                 if made {
@@ -284,22 +316,26 @@ impl State {
                 }
                 drop(reply.send(answer.map(|a| a.to_sdp_string())));
             }
-            Command::Answer(answer, reply) => drop(reply.send(self.answer(&answer))),
+            Command::Answer(answer, reply) => {
+                let taken = self.answer(&answer);
+                match &taken {
+                    Ok(()) => log!("their answer taken"),
+                    Err(e) => log!("their answer refused: {e}\n{answer}"),
+                }
+                drop(reply.send(taken));
+            }
             Command::Candidate(candidate, reply) => {
                 let added = Candidate::from_sdp_string(&candidate).map_err(text).map(|c| self.rtc.add_remote_candidate(c));
+                log!("their candidate {candidate}: {added:?}");
                 drop(reply.send(added));
             }
             Command::Channel(config, reply) => {
                 let number = self.channels.len() as u32;
-                self.offered = None;
+                self.channels.push(None);
                 if self.negotiated {
-                    let mut change = self.rtc.sdp_api();
-                    let id = change.add_channel_with_config(config);
-                    // the first channel of a connection made without any needs a new offer
-                    self.pending = change.apply().map(|(_, pending)| pending);
-                    self.channels.push(Some(id));
+                    self.open_in_band(number, config);
                 } else {
-                    self.channels.push(None);
+                    self.offered = None;
                     self.waiting.push((number, config));
                 }
                 drop(reply.send(Ok(number)));
@@ -356,15 +392,49 @@ impl State {
         Ok(offer)
     }
 
-    fn answer(&mut self, answer: &str) -> Result<(), String> {
-        let answer = SdpAnswer::from_sdp_string(answer).map_err(text)?;
-        let pending = self.pending.take().ok_or("no offer is waiting for an answer")?;
+    fn answer(&mut self, answer_text: &str) -> Result<(), String> {
+        let answer = SdpAnswer::from_sdp_string(answer_text).map_err(text)?;
+        let Some(pending) = self.pending.take() else {
+            // The page may offer again with nothing new (Meet does, once connected), for which str0m has no offer to
+            // wait on: the other side's answer to it changes nothing here.
+            if self.negotiated {
+                log!("an answer to an unchanged offer");
+                return Ok(());
+            }
+            return Err("no offer is waiting for an answer".into());
+        };
         self.rtc.sdp_api().accept_answer(pending, answer).map_err(text)?;
         self.negotiated = true;
+        self.sctp |= answer_text.contains("m=application");
         self.offered = None;
-        self.waiting.clear();
-        self.new_tracks.clear();
+        // what was made while the offer was on its way: channels open on the connection there is now, tracks wait for
+        // the next offer
+        self.new_tracks.retain(|n| self.tracks[*n as usize].is_none());
+        let waiting = std::mem::take(&mut self.waiting);
+        for (number, config) in waiting {
+            if self.channels[number as usize].is_none() {
+                self.open_in_band(number, config);
+            }
+        }
         Ok(())
+    }
+
+    /// A channel of a connection already agreed on. With SCTP there it is made directly: str0m drops an offer that
+    /// waits for its answer as soon as the descriptions are touched (even for a change with nothing to offer).
+    fn open_in_band(&mut self, number: u32, config: ChannelConfig) {
+        if self.sctp {
+            self.channels[number as usize] = Some(self.rtc.direct_api().create_data_channel(config));
+        } else if self.pending.is_some() {
+            self.waiting.push((number, config));
+        } else {
+            // the first channel of a connection made without any needs an offer
+            let mut change = self.rtc.sdp_api();
+            self.channels[number as usize] = Some(change.add_channel_with_config(config));
+            if let Some((offer, pending)) = change.apply() {
+                self.offered = Some(offer.to_sdp_string());
+                self.pending = Some(pending);
+            }
+        }
     }
 
     /// Numbers for the tracks of the other side's offer, at once: str0m tells of them only when connected.
@@ -411,6 +481,15 @@ impl State {
     }
 
     fn event(&mut self, event: Event) {
+        match &event {
+            Event::Connected => log!("connected"),
+            Event::IceConnectionStateChange(s) => log!("ice {s:?}"),
+            Event::MediaAdded(m) => log!("track {} {:?}", m.mid, m.kind),
+            Event::ChannelOpen(_, label) => log!("channel {label:?} open"),
+            Event::PeerStats(s) => log!("received {} bytes, {} of them media", s.peer_bytes_rx, s.bytes_rx),
+            Event::MediaIngressStats(s) => log!("receiving {} {:?}: {} packets, {} bytes", s.mid, s.rid, s.packets, s.bytes),
+            _ => {}
+        }
         let notice = match event {
             Event::Connected => Notice::Connected,
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) => Notice::Disconnected,
@@ -436,6 +515,14 @@ impl State {
                     if let Some(mut writer) = self.rtc.writer(d.mid) {
                         let _ = writer.request_keyframe(d.rid, KeyframeRequestKind::Pli);
                     }
+                }
+                // how much arrives, now and then (a silent Opus frame is a few bytes, speech some tens)
+                let count = self.heard.entry(track).or_default();
+                count.0 += 1;
+                count.1 += d.data.len();
+                if count.0 == 1 || count.0 % 250 == 0 {
+                    log!("track {track} {:?}: {} frames, {} bytes a frame lately", d.params.spec().codec, count.0, count.1 / if count.0 == 1 { 1 } else { 250 });
+                    count.1 = 0;
                 }
                 Notice::Frame { track: track as u32, time: d.time.numer(), data: d.data.to_vec() }
             }
