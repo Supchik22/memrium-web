@@ -825,6 +825,7 @@ impl Web {
         let mut weighed = false;
         let mut snapped = None;
         let (mut picks, mut checks) = (Vec::new(), Vec::new());
+        let (mut wants, mut notes) = (Vec::new(), Vec::new());
         let mut forms = Vec::new();
         let (mut fulls, mut pips, mut sounds, mut page_texts, mut marked) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         while let Ok(s) = e.said.try_recv() {
@@ -953,6 +954,9 @@ impl Web {
                         weighed = true;
                     }
                 }
+                Said::Ask { tab, number, kinds } => wants.push((tab, number, kinds)),
+                Said::Unask(tab) => self.asked.unwant(tab),
+                Said::Notify(tab, title, body) => notes.push((tab, title, body)),
                 Said::DialogDefault(n, text) => self.asked.starts_with(n, text),
                 Said::Dialog { tab, number, kind, text } => self.asked.put(tab, number, &kind, text),
                 Said::Choose { tab, multiple, types } => self.asked.files(tab, multiple, types),
@@ -966,6 +970,12 @@ impl Web {
         }
         for n in free {
             self.release(n);
+        }
+        for (tab, number, kinds) in wants {
+            self.page_wants(tab, number, kinds);
+        }
+        for (tab, title, body) in notes {
+            self.page_notifies(tab, &title, &body);
         }
         for (tab, picked) in picks {
             self.watch_picked(tab, &picked);

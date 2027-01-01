@@ -3,7 +3,7 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr;
 
-use crate::{Notice, Peer};
+use crate::{ChannelConfig, Notice, Peer, Reliability};
 
 pub const CONNECTED: c_int = 0;
 pub const DISCONNECTED: c_int = 1;
@@ -11,6 +11,7 @@ pub const CHANNEL_OPEN: c_int = 2;
 pub const DATA: c_int = 3;
 pub const CHANNEL_CLOSED: c_int = 4;
 pub const FAILED: c_int = 5;
+pub const CANDIDATE: c_int = 6;
 
 type Callback = extern "C" fn(user: *mut c_void, kind: c_int, channel: u32, binary: c_int, data: *const u8, len: usize);
 
@@ -37,6 +38,7 @@ pub unsafe extern "C" fn memrium_rtc_new(loopback: c_int, callback: Callback, us
             Notice::Data { channel, binary, data } => (DATA, *channel, *binary, &data[..]),
             Notice::ChannelClosed { channel } => (CHANNEL_CLOSED, *channel, false, &[][..]),
             Notice::Failed(why) => (FAILED, 0, false, why.as_bytes()),
+            Notice::Candidate(c) => (CANDIDATE, 0, false, c.as_bytes()),
         };
         callback(user.get(), kind, channel, binary as c_int, data.as_ptr(), data.len());
     });
@@ -90,13 +92,27 @@ pub unsafe extern "C" fn memrium_rtc_candidate(peer: *const Peer, candidate: *co
     (*peer).candidate(str_of(candidate)).is_ok() as c_int
 }
 
-/// The channel's number, or -1.
+/// The channel's number, or -1. `max_life` (ms), `max_retransmits` and `id` (a channel both sides make themselves)
+/// are -1 when the page did not give them.
 ///
 /// # Safety
 /// As [`memrium_rtc_accept`].
 #[no_mangle]
-pub unsafe extern "C" fn memrium_rtc_channel(peer: *const Peer, label: *const c_char) -> c_int {
-    (*peer).channel(str_of(label)).map_or(-1, |n| n as c_int)
+pub unsafe extern "C" fn memrium_rtc_channel(peer: *const Peer, label: *const c_char, protocol: *const c_char, ordered: c_int, max_life: c_int, max_retransmits: c_int, id: c_int) -> c_int {
+    let reliability = match (u16::try_from(max_life), u16::try_from(max_retransmits)) {
+        (Ok(lifetime), _) => Reliability::MaxPacketLifetime { lifetime },
+        (_, Ok(retransmits)) => Reliability::MaxRetransmits { retransmits },
+        _ => Reliability::Reliable,
+    };
+    let config = ChannelConfig { label: str_of(label).into(), protocol: str_of(protocol).into(), ordered: ordered != 0, reliability, negotiated: u16::try_from(id).ok() };
+    (*peer).channel_with(config).map_or(-1, |n| n as c_int)
+}
+
+/// # Safety
+/// `peer` is alive.
+#[no_mangle]
+pub unsafe extern "C" fn memrium_rtc_channel_close(peer: *const Peer, channel: u32) {
+    (*peer).close_channel(channel);
 }
 
 /// # Safety

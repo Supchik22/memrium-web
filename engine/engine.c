@@ -27,6 +27,8 @@
  *         link ID URL, image ID URL, then menu ID FLAGS (1 a text field, 2 text is selected): a context menu is wanted
  *         pagetext ID TEXT (escaped) | aimarked ID COUNT | found ID COUNT | fullscreen ID 0|1 | pipframe ID W H (in FRAMES_FILE.pip) | pipplays ID 0|1 [W H of the video] | pipend ID
  *         dialogdefault N TEXT, then dialog ID N alert|confirm|prompt|leave TEXT: the page's script waits for `answer`
+ *         ask ID N KINDS (camera microphone screen location notifications, with commas): wanted, `grant N 0|1` answers
+ *         unask ID (the page left: its questions are gone) | notify ID TITLE\tBODY (escaped)
  *         choose ID MULTIPLE TYPES (MIME types, with commas): files are wanted for the page, `chosen` gives them
  *         download N PATH | downloading N 0..1 BYTES | downloaded N | downloadfail N WHY (files go to the downloads
  *         folder, or MEMRIUM_WEB_DOWNLOADS)
@@ -408,6 +410,16 @@ typedef struct {
 static GHashTable *asked;
 static int next_dialog = 1;
 
+/* a permission a page waits for */
+typedef struct {
+    int page;
+    WebKitPermissionRequest *request;
+} Wanted;
+
+static GHashTable *wanted;
+static int next_wanted = 1;
+static void grant(int n, int yes);
+
 static void print_escaped(const char *text)
 {
     for (const char *p = text ? text : ""; *p; p++) {
@@ -637,6 +649,31 @@ static int site_has(Page *page, char flag)
     return s && strchr(s->flags, flag);
 }
 
+/* what sites were told about notifications, so that `Notification.permission` says it before they ask again */
+static void notification_permissions(WebKitWebContext *context, gpointer unused)
+{
+    GList *yes = NULL, *no = NULL;
+    for (int i = 0; i < site_count; i++) {
+        int allowed = strchr(sites[i].flags, 'n') != NULL;
+        if (!allowed && !strchr(sites[i].flags, 'm'))
+            continue;
+        /* (the browser keeps a site without its "www.") */
+        const char *before[] = { "", "www." };
+        for (int w = 0; w < 2; w++) {
+            char *host = g_strconcat(before[w], sites[i].host, NULL);
+            WebKitSecurityOrigin *origin = webkit_security_origin_new("https", host, 0);
+            if (allowed)
+                yes = g_list_prepend(yes, origin);
+            else
+                no = g_list_prepend(no, origin);
+            g_free(host);
+        }
+    }
+    webkit_web_context_initialize_notification_permissions(context, yes, no);
+    g_list_free_full(yes, (GDestroyNotify)webkit_security_origin_unref);
+    g_list_free_full(no, (GDestroyNotify)webkit_security_origin_unref);
+}
+
 /* one feature of sites.js, on the sites that have it turned on */
 static void add_feature(Page *page, const char *call, char **hosts, char **but, WebKitUserContentInjectedFrames frames, WebKitUserScriptInjectionTime when)
 {
@@ -833,8 +870,12 @@ static void touch_icon_found(GObject *source, GAsyncResult *result, gpointer id)
         g_object_unref(value);
 }
 
+static void unask(int page);
+
 static void load_changed(WebKitWebView *v, WebKitLoadEvent event, Page *page)
 {
+    if (event == WEBKIT_LOAD_COMMITTED)
+        unask(page->id);
     /* the first load after a crash is the page that says so; any later one is the site again */
     if (event == WEBKIT_LOAD_STARTED && page->down)
         page->down = page->down == 1 ? 2 : 0;
@@ -940,6 +981,7 @@ static void forget_memory(int id);
 
 static void close_page(Page *page)
 {
+    unask(page->id);
     forget_memory(page->id);
     forget_waiting(page->id);
     if (pip == page)
@@ -1057,6 +1099,10 @@ static void command(char *line)
     }
     if (sscanf(line, "answer %d %d%n", &a, &b, &c) == 2) {
         answer(a, b != 0, line[c] == ' ' ? line + c + 1 : "");
+        return;
+    }
+    if (sscanf(line, "grant %d %d", &a, &b) == 2) {
+        grant(a, b != 0);
         return;
     }
     if (sscanf(line, "block %d", &a) == 1) {
@@ -1523,10 +1569,87 @@ static void closing(WebKitWebView *v, Page *page)
     fflush(stdout);
 }
 
-/* location, camera, notifications: nothing is granted until the browser can ask */
-static gboolean permission(WebKitWebView *v, WebKitPermissionRequest *request, gpointer unused)
+/* camera, microphone, screen, location and notifications are asked of the browser; the rest is refused */
+static gboolean permission(WebKitWebView *v, WebKitPermissionRequest *request, Page *page)
 {
-    webkit_permission_request_deny(request);
+    const char *kinds = NULL;
+    if (WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(request)) {
+        WebKitUserMediaPermissionRequest *media = WEBKIT_USER_MEDIA_PERMISSION_REQUEST(request);
+        gboolean sound = webkit_user_media_permission_is_for_audio_device(media);
+        gboolean picture = webkit_user_media_permission_is_for_video_device(media);
+        kinds = webkit_user_media_permission_is_for_display_device(media) ? "screen"
+            : sound && picture ? "camera,microphone" : picture ? "camera" : "microphone";
+    } else if (WEBKIT_IS_NOTIFICATION_PERMISSION_REQUEST(request)) {
+        kinds = "notifications";
+    } else if (WEBKIT_IS_GEOLOCATION_PERMISSION_REQUEST(request)) {
+        kinds = "location";
+    } else if (WEBKIT_IS_DEVICE_INFO_PERMISSION_REQUEST(request) && site_has(page, 'k')) {
+        /* the names of cameras and microphones, for a site that may use one */
+        webkit_permission_request_allow(request);
+        return TRUE;
+    }
+    if (!kinds) {
+        webkit_permission_request_deny(request);
+        return TRUE;
+    }
+    Wanted *one = g_new0(Wanted, 1);
+    int n = next_wanted++;
+    one->page = page->id;
+    one->request = g_object_ref(request);
+    g_hash_table_insert(wanted, GINT_TO_POINTER(n), one);
+    printf("ask %d %d %s\n", page->id, n, kinds);
+    fflush(stdout);
+    return TRUE;
+}
+
+static void grant(int n, int yes)
+{
+    Wanted *one = g_hash_table_lookup(wanted, GINT_TO_POINTER(n));
+    if (!one)
+        return;
+    if (yes)
+        webkit_permission_request_allow(one->request);
+    else
+        webkit_permission_request_deny(one->request);
+    g_hash_table_remove(wanted, GINT_TO_POINTER(n));
+}
+
+/* what a page asked for is refused once it is gone or elsewhere */
+static void unask(int page)
+{
+    GHashTableIter all;
+    gpointer value;
+    int any = 0;
+    g_hash_table_iter_init(&all, wanted);
+    while (g_hash_table_iter_next(&all, NULL, &value)) {
+        Wanted *one = value;
+        if (one->page != page)
+            continue;
+        webkit_permission_request_deny(one->request);
+        g_hash_table_iter_remove(&all);
+        any = 1;
+    }
+    if (any) {
+        printf("unask %d\n", page);
+        fflush(stdout);
+    }
+}
+
+static void wanted_free(gpointer data)
+{
+    Wanted *one = data;
+    g_object_unref(one->request);
+    g_free(one);
+}
+
+static gboolean notification(WebKitWebView *v, WebKitNotification *note, Page *page)
+{
+    const char *title = webkit_notification_get_title(note);
+    const char *body = webkit_notification_get_body(note);
+    char *both = g_strdup_printf("%s\t%s", title ? title : "", body ? body : "");
+    printf("notify %d ", page->id);
+    print_escaped(both);
+    g_free(both);
     return TRUE;
 }
 
@@ -1617,6 +1740,10 @@ static Page *add_page(int id, WebKitWebView *related)
     g_signal_connect(page->web, "close", G_CALLBACK(closing), page);
     g_signal_connect(page->web, "web-process-terminated", G_CALLBACK(crashed), page);
     g_signal_connect(page->web, "permission-request", G_CALLBACK(permission), page);
+    g_signal_connect(page->web, "show-notification", G_CALLBACK(notification), page);
+    /* (off in WebKit unless asked for: without it a page finds no camera at all) */
+    webkit_settings_set_enable_media_stream(webkit_web_view_get_settings(page->web), TRUE);
+    webkit_settings_set_enable_webrtc(webkit_web_view_get_settings(page->web), TRUE);
     g_signal_connect(page->web, "script-dialog", G_CALLBACK(script_dialog), page);
     g_signal_connect(page->web, "run-file-chooser", G_CALLBACK(choose), page);
     g_signal_connect(page->web, "load-changed", G_CALLBACK(load_changed), page);
@@ -1655,6 +1782,7 @@ int main(int argc, char **argv)
     g_free(pip_file);
     snap_file = g_strconcat(argv[1], ".snap", NULL);
     session = webkit_network_session_new(argv[2], argv[3]);
+    g_signal_connect(webkit_web_context_get_default(), "initialize-notification-permissions", G_CALLBACK(notification_permissions), NULL);
     char *cookies = g_build_filename(argv[2], "cookies.sqlite", NULL);
     webkit_cookie_manager_set_persistent_storage(webkit_network_session_get_cookie_manager(session), cookies, WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);
     webkit_website_data_manager_set_favicons_enabled(webkit_network_session_get_website_data_manager(session), TRUE);
@@ -1668,6 +1796,7 @@ int main(int argc, char **argv)
         g_unsetenv("MEMRIUM_WEB_BUFFERS");
     }
     asked = g_hash_table_new_full(NULL, NULL, NULL, g_free);
+    wanted = g_hash_table_new_full(NULL, NULL, NULL, wanted_free);
     downloads = g_hash_table_new_full(NULL, NULL, NULL, g_object_unref);
     taken = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     g_signal_connect(session, "download-started", G_CALLBACK(download_started), NULL);

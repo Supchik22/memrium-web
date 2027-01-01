@@ -9,8 +9,8 @@ pkgs.stdenv.mkDerivation {
   src = ../engine/engine.c;
   dontUnpack = true;
   nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsNoGuiHook ];
-  # TLS, video and sound are found at run time through these
-  buildInputs = [ wpewebkit pkgs.glib pkgs.libsoup_3 pkgs.libxkbcommon pkgs.glib-networking pkgs.gsettings-desktop-schemas ]
+  # TLS, video and sound are found at run time through these (pipewire: cameras and screen sharing)
+  buildInputs = [ wpewebkit pkgs.glib pkgs.libsoup_3 pkgs.libxkbcommon pkgs.glib-networking pkgs.gsettings-desktop-schemas pkgs.pipewire ]
     ++ (with pkgs.gst_all_1; [ gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav ]);
   selectionScript = ../engine/selection.js;
   quotesScript = ../engine/quotes.js;

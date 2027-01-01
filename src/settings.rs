@@ -279,6 +279,8 @@ struct Edit {
     clear_history: bool,
     /// a saved sign-in to copy the password of, or to remove (with its name, to ask about)
     copy_password: Option<zbus::zvariant::OwnedObjectPath>,
+    /// the site whose permissions are forgotten
+    unallow: Option<String>,
     remove_password: Option<(zbus::zvariant::OwnedObjectPath, String)>,
     import: Option<crate::import::Source>,
 }
@@ -585,6 +587,7 @@ impl Web {
             clear_history: false,
             copy_password: None,
             remove_password: None,
+            unallow: None,
             import: None,
         };
         let title = SECTIONS.iter().find(|s| s.0 == section).map_or("", |s| s.2);
@@ -759,6 +762,17 @@ impl Web {
                 if !self.shield.busy() {
                     shield.push(layout::button("Update lists", |e: &mut Edit| e.update = true));
                 }
+                let allowed: Vec<Node<Edit>> = prefs.sites.iter().filter(|(_, r)| !r.allow.is_empty()).map(|(site, r)| {
+                    let said = crate::sites::PERMISSIONS.iter().filter_map(|p| {
+                        let yes = *r.allow.get(p.0)?;
+                        Some(format!("{}: {}", chebrium::i18n::tr(p.1), chebrium::i18n::tr(if yes { "Allowed" } else { "Blocked" })))
+                    });
+                    let gone = site.clone();
+                    layout::row(vec![layout::name(site.clone()).fill(), layout::hint(said.collect::<Vec<_>>().join(", ")), layout::button("Remove", move |e: &mut Edit| e.unallow = Some(gone.clone()))])
+                }).collect();
+                if !allowed.is_empty() {
+                    body.push(group("Permissions", allowed));
+                }
                 body.push(group("Shield", vec![layout::switch_row("Block ads and trackers", |e: &mut Edit| &mut e.p.block_ads), layout::row(shield)]));
                 body.push(layout::note(chebrium::i18n::trf("Rules from {}, fetched from their authors every few days.", &[crate::shield::Shield::names().to_string()])));
                 if !prefs.unblocked.is_empty() {
@@ -889,6 +903,17 @@ impl Web {
         }
         if let Some(item) = e.copy_password {
             self.passwords.copy(item);
+        }
+        if let Some(site) = e.unallow {
+            if let Some(rules) = self.prefs.sites.get_mut(&site) {
+                rules.allow.clear();
+                if *rules == crate::sites::SiteRules::default() {
+                    self.prefs.sites.remove(&site);
+                }
+            }
+            self.apply_prefs();
+            self.tell_sites();
+            host.redraw = true;
         }
         if let Some((item, name)) = e.remove_password {
             self.ask = Some(crate::Ask::Password { item, name });

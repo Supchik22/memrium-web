@@ -47,6 +47,34 @@ pub struct SiteRules {
     /// a first part of `AGENTS`, a name of `PLACES` (empty: as it is)
     pub agent: String,
     pub place: String,
+    /// what the site was allowed (`true`) or refused, by the engine's word for it (`PERMISSIONS`)
+    pub allow: BTreeMap<String, bool>,
+}
+
+/// What a page may ask for: the engine's word and what the card says.
+pub const PERMISSIONS: [(&str, &str); 5] = [("camera", "Use your camera"), ("microphone", "Use your microphone"), ("screen", "See your screen"), ("location", "Know where you are"), ("notifications", "Send you notifications")];
+
+impl SiteRules {
+    /// The remembered answer to all of `kinds`: one refusal refuses, and an unknown one means ask.
+    pub fn answer(&self, kinds: &[String]) -> Option<bool> {
+        if kinds.iter().any(|k| self.allow.get(k) == Some(&false)) {
+            return Some(false);
+        }
+        kinds.iter().all(|k| self.allow.get(k) == Some(&true)).then_some(true)
+    }
+
+    /// The letters of the line to the engine that come from permissions.
+    fn permission_flags(&self) -> String {
+        let said = |k: &str| self.allow.get(k).copied();
+        let mut out = String::new();
+        if let Some(yes) = said("notifications") {
+            out.push(if yes { 'n' } else { 'm' });
+        }
+        if said("camera") == Some(true) || said("microphone") == Some(true) {
+            out.push('k');
+        }
+        out
+    }
 }
 
 impl SiteRules {
@@ -73,7 +101,7 @@ pub fn line(all: &BTreeMap<String, SiteRules>) -> String {
         if host.contains([' ', '|', ':', '"']) {
             continue;
         }
-        let flags: String = [(r.copy, 'c'), (r.paste, 'p'), (r.awake, 'a'), (r.no_hold, 'h'), (r.dark, 'd'), (r.theme, 't'), (r.tab_fullscreen, 'f'), (r.hide_screen, 's'), (r.own_colours, 'o')].into_iter().filter_map(|(on, c)| on.then_some(c)).collect();
+        let flags: String = [(r.copy, 'c'), (r.paste, 'p'), (r.awake, 'a'), (r.no_hold, 'h'), (r.dark, 'd'), (r.theme, 't'), (r.tab_fullscreen, 'f'), (r.hide_screen, 's'), (r.own_colours, 'o')].into_iter().filter_map(|(on, c)| on.then_some(c)).chain(r.permission_flags().chars()).collect();
         let agent = AGENTS.iter().find(|a| !a.0.is_empty() && a.0 == r.agent).map_or("-", |a| a.0);
         let (lat, lon, zone) = PLACES.iter().find(|p| p.0 == r.place).map_or(("-", "-", "-"), |p| (p.1, p.2, p.3));
         out.push_str(&format!(" {host}|{flags}|{agent}|{lat}|{lon}|{zone}"));
@@ -184,6 +212,20 @@ impl Web {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permissions_are_remembered_and_told() {
+        let kinds = |k: &[&str]| k.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let mut rules = SiteRules::default();
+        assert_eq!(rules.answer(&kinds(&["camera"])), None);
+        rules.allow.insert("camera".into(), true);
+        assert_eq!(rules.answer(&kinds(&["camera"])), Some(true));
+        assert_eq!(rules.answer(&kinds(&["camera", "microphone"])), None, "half known is asked");
+        rules.allow.insert("microphone".into(), false);
+        assert_eq!(rules.answer(&kinds(&["camera", "microphone"])), Some(false));
+        rules.allow.insert("notifications".into(), true);
+        assert_eq!(rules.permission_flags(), "nk");
+    }
 
     #[test]
     fn the_engine_is_told_of_sites_in_one_line() {

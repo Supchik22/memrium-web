@@ -1,0 +1,15 @@
+WPE: look for cameras through the portal, as the GTK port does (upstream gives an empty list).
+
+--- a/Source/WebCore/platform/mediastream/gstreamer/PipeWireCaptureDeviceManager.cpp	2027-01-01 15:14:34.929497798 +0200
++++ b/Source/WebCore/platform/mediastream/gstreamer/PipeWireCaptureDeviceManager.cpp	2027-01-01 15:14:34.946765867 +0200
+@@ -54,10 +54,6 @@
+         return;
+     }
+ 
+-#if PLATFORM(WPE)
+-    callback();
+-    return;
+-#endif
+     if (!m_pipewireDeviceProvider || !gstObjectHasProperty(GST_OBJECT_CAST(m_pipewireDeviceProvider.get()), "fd"_s)) {
+         GST_WARNING("PipeWire Device Provider is missing or too old. Please install PipeWire >= 0.3.64.");
+         callback();

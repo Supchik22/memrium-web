@@ -1,0 +1,107 @@
+Memrium: WebRTC on our own backend (web/rtc, str0m) instead of libwebrtc or GstWebRTC.
+The backend files are web/rtc/webkit; MEMRIUM_RTC_DIR and MEMRIUM_RTC_LIB say where they and the library are.
+
+--- a/Source/cmake/GStreamerChecks.cmake
++++ b/Source/cmake/GStreamerChecks.cmake
+@@ -68,7 +68,8 @@
+             endif ()
+         endif ()
+     else ()
+-        SET_AND_EXPOSE_TO_BUILD(USE_LIBWEBRTC TRUE)
++        # Memrium: neither libwebrtc nor GstWebRTC; our own backend (Modules/mediastream/str0m)
++        SET_AND_EXPOSE_TO_BUILD(USE_LIBWEBRTC FALSE)
+     endif ()
+ else ()
+     SET_AND_EXPOSE_TO_BUILD(USE_LIBWEBRTC FALSE)
+--- a/Source/WebCore/Modules/mediastream/PeerConnectionBackend.cpp
++++ b/Source/WebCore/Modules/mediastream/PeerConnectionBackend.cpp
+@@ -88,12 +88,7 @@
+ 
+ #else
+ 
+-static std::unique_ptr<PeerConnectionBackend> createNoPeerConnectionBackend(RTCPeerConnection&, MediaEndpointConfiguration&&)
+-{
+-    return nullptr;
+-}
+-
+-CreatePeerConnectionBackend PeerConnectionBackend::create = createNoPeerConnectionBackend;
++// Memrium: `create` is defined by our backend (web/rtc/webkit/Str0mPeerConnectionBackend.cpp)
+ 
+ std::optional<RTCRtpCapabilities> PeerConnectionBackend::receiverCapabilities(ScriptExecutionContext&, const String&)
+ {
+--- a/Source/WebCore/PlatformWPE.cmake
++++ b/Source/WebCore/PlatformWPE.cmake
+@@ -180,3 +180,17 @@
+ list(APPEND WebCore_PRIVATE_DEFINITIONS
+      BITMAP_TEXTURE_POOL_MAX_SIZE_IN_MB=80
+ )
++
++# Memrium: WebRTC's data channels on str0m. MEMRIUM_RTC_DIR is web/rtc of the desktop's tree, MEMRIUM_RTC_LIB its
++# static library (cargo build --release there).
++if (ENABLE_WEB_RTC)
++    list(APPEND WebCore_SOURCES
++        ${MEMRIUM_RTC_DIR}/webkit/Str0mConnection.cpp
++        ${MEMRIUM_RTC_DIR}/webkit/Str0mPeerConnectionBackend.cpp
++    )
++    list(APPEND WebCore_PRIVATE_INCLUDE_DIRECTORIES
++        ${MEMRIUM_RTC_DIR}/include
++        ${MEMRIUM_RTC_DIR}/webkit
++    )
++    list(APPEND WebCore_LIBRARIES ${MEMRIUM_RTC_LIB})
++endif ()
+--- a/Source/WebKit/WebProcess/Storage/RemoteWorkerLibWebRTCProvider.h
++++ b/Source/WebKit/WebProcess/Storage/RemoteWorkerLibWebRTCProvider.h
+@@ -35,7 +35,8 @@
+ 
+ namespace WebKit {
+ 
+-#if ENABLE(WEB_RTC)
++// Memrium: with our own backend there is neither; the workers get WebCore's plain provider
++#if ENABLE(WEB_RTC) && (USE(LIBWEBRTC) || USE(GSTREAMER_WEBRTC))
+ 
+ #if USE(LIBWEBRTC)
+ using RemoteWorkerLibWebRTCProviderBase = WebCore::LibWebRTCProvider;
+--- a/Source/WebKit/WebProcess/Storage/WebSharedWorkerContextManagerConnection.cpp
++++ b/Source/WebKit/WebProcess/Storage/WebSharedWorkerContextManagerConnection.cpp
+@@ -32,6 +32,7 @@
+ #include "RemoteWorkerFrameLoaderClient.h"
+ #include "RemoteWorkerInitializationData.h"
+ #include "RemoteWorkerLibWebRTCProvider.h"
++#include <WebCore/WebRTCProvider.h>
+ #include "WebBadgeClient.h"
+ #include "WebBroadcastChannelRegistry.h"
+ #include "WebCacheStorageProvider.h"
+@@ -114,7 +115,11 @@
+     pageConfiguration.broadcastChannelRegistry = WebProcess::singleton().broadcastChannelRegistry();
+     pageConfiguration.userContentProvider = m_userContentController;
+ #if ENABLE(WEB_RTC)
++#if USE(LIBWEBRTC) || USE(GSTREAMER_WEBRTC)
+     pageConfiguration.webRTCProvider = makeUniqueRef<RemoteWorkerLibWebRTCProvider>();
++#else
++    pageConfiguration.webRTCProvider = WebCore::WebRTCProvider::create();
++#endif
+ #endif
+     pageConfiguration.storageProvider = makeUniqueRef<WebStorageProvider>(WebProcess::singleton().mediaKeysStorageDirectory(), WebProcess::singleton().mediaKeysStorageSalt());
+ 
+--- a/Source/WebKit/WebProcess/Storage/WebSWContextManagerConnection.cpp
++++ b/Source/WebKit/WebProcess/Storage/WebSWContextManagerConnection.cpp
+@@ -35,6 +35,7 @@
+ #include "RemoteWorkerFrameLoaderClient.h"
+ #include "RemoteWorkerInitializationData.h"
+ #include "RemoteWorkerLibWebRTCProvider.h"
++#include <WebCore/WebRTCProvider.h>
+ #include "ServiceWorkerFetchTaskMessages.h"
+ #include "WebBadgeClient.h"
+ #include "WebBroadcastChannelRegistry.h"
+@@ -163,7 +164,11 @@
+         pageConfiguration.cookieJar = WebCookieJar::create();
+         pageConfiguration.cryptoClient = makeUniqueRef<WebCryptoClient>();
+ #if ENABLE(WEB_RTC)
++#if USE(LIBWEBRTC) || USE(GSTREAMER_WEBRTC)
+         pageConfiguration.webRTCProvider = makeUniqueRef<RemoteWorkerLibWebRTCProvider>();
++#else
++        pageConfiguration.webRTCProvider = WebCore::WebRTCProvider::create();
++#endif
+ #endif
+         pageConfiguration.storageProvider = makeUniqueRef<WebStorageProvider>(WebProcess::singleton().mediaKeysStorageDirectory(), WebProcess::singleton().mediaKeysStorageSalt());
+ 

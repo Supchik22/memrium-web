@@ -262,10 +262,29 @@ Chosen over waiting for LibWebRTC in WPE 2.56 (~March 2027), building the unfini
 - Agreed 2027-01-01: a thin C++ layer for those interfaces, the protocols in Rust (`str0m`) behind a C ABI, not
   written by us. Encoding and decoding with GStreamer.
 - Incremental build: `web/nix/dev-build.sh` (in `~/Data/wpe-build`).
+- **Data channel works (2027-01-01)**: two peers on one page in the engine built by `dev-build.sh` + `dev-engine.sh`
+  (loopback). WebKit's changes are `web/nix/patches/webrtc-str0m.patch`, the backend `web/rtc/webkit/`. Missing:
+  `wpewebkit.nix` cannot build it yet (no patch applied there, no Rust library), so a clean nix-build fails; media,
+  statistics, `connectionState`, `.local` candidates; `label` only for a channel made by the other side.
+- **The web process has no network** (bubblewrap `--unshare-net`). Chosen way (2027-01-01): the sandbox stays; the
+  network process lists the addresses, binds the UDP sockets and hands them over as file descriptors (a socket keeps the
+  network it was made in), `str0m` takes them as it takes its own now. A page's process that was taken over could send
+  UDP anywhere with them, about what upstream's libwebrtc proxy allows; it gets no TCP. Until then: loopback only,
+  which is enough for two peers on one test page.
 - Steps: (1) an incremental WebKit build in a directory of its own (the nix recipe rebuilds everything, ~1 h 50 min);
   (2) data channel between two pages; (3) audio call on a test page; (4) video; (5) real sites.
 - Needed beside it: the browser asking for camera and microphone, and why the engine sees no camera.
 - Cost: our patch has to be carried over every WebKit update.
+
+## Wanted (2027-01-01)
+Everything under "Not there yet" is to be done except DRM video: permissions (started), HTTP passwords, certificate
+errors, push notifications, passkeys, the rarely felt APIs, and in the browser itself, **Chrome extensions** too.
+
+## Permissions (2027-01-01)
+A page that wants the camera, the microphone, the screen, the location or to send notifications is asked about in a
+card over it (`dialogs.rs`). Allow and Block are remembered for the site (`sites` in the settings, removed under
+Privacy); Esc or ✕ says no this once. The engine says `ask TAB N KINDS`, takes `grant N 0|1`, says `unask TAB` when
+the page goes elsewhere, and `notify TAB TITLE\tBODY` for a notification.
 
 ## WebGPU (planned 2027-01-01, after calls)
 WPE 2.54.4 has the JavaScript API (`WebCore/Modules/WebGPU`) and the `ENABLE_WEBGPU` option (off), but the

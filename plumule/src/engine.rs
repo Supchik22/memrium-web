@@ -64,6 +64,11 @@ pub enum Said {
     /// the colour a page asks its surroundings to be
     Theme(u32, Option<[u8; 3]>),
     /// the text a prompt starts with, told before its `Dialog`
+    /// the page of `tab` wants these (camera, microphone, screen, location, notifications): `grant N 0|1`
+    Ask { tab: u32, number: u32, kinds: Vec<String> },
+    /// its questions are gone with the page
+    Unask(u32),
+    Notify(u32, String, String),
     DialogDefault(u32, String),
     /// a script of page `tab` waits for an answer
     Dialog { tab: u32, number: u32, kind: String, text: String },
@@ -160,6 +165,17 @@ pub fn parse(line: &str) -> Option<Said> {
             let number = part.next()?.parse().ok()?;
             let kind = part.next()?.to_string();
             Said::Dialog { tab, number, kind, text: unescape(part.next().unwrap_or("")) }
+        }
+        // (the page is `tab`; the first number of `ask` after it is the question's)
+        "ask" => {
+            let (number, kinds) = rest.split_once(' ')?;
+            Said::Ask { tab, number: number.parse().ok()?, kinds: kinds.split(',').map(String::from).collect() }
+        }
+        "unask" => Said::Unask(tab),
+        "notify" => {
+            let text = unescape(rest);
+            let (title, body) = text.split_once('\t').unwrap_or((&text, ""));
+            Said::Notify(tab, title.to_string(), body.to_string())
         }
         "choose" => {
             let (multiple, types) = rest.split_once(' ').unwrap_or((rest, ""));

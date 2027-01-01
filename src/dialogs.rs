@@ -22,9 +22,17 @@ struct Question {
     answer: String,
 }
 
+struct Want {
+    tab: u32,
+    number: u32,
+    kinds: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct Asked {
     list: Vec<Question>,
+    /// permissions waiting for the user
+    wants: Vec<Want>,
     defaults: Vec<(u32, String)>,
     /// Enter or Esc, waiting for the next frame
     pub key: Option<bool>,
@@ -50,7 +58,17 @@ impl Asked {
     pub fn forget(&mut self, tab: u32) -> Vec<u32> {
         let gone = self.list.iter().filter(|q| q.tab == tab).map(|q| q.number).collect();
         self.list.retain(|q| q.tab != tab);
+        self.unwant(tab);
         gone
+    }
+
+    pub fn want(&mut self, tab: u32, number: u32, kinds: Vec<String>) {
+        self.wants.push(Want { tab, number, kinds });
+    }
+
+    /// The engine refused them itself: the page is gone.
+    pub fn unwant(&mut self, tab: u32) {
+        self.wants.retain(|w| w.tab != tab);
     }
 
     pub fn files(&mut self, _tab: u32, multiple: bool, types: Vec<String>) {
@@ -157,13 +175,82 @@ impl Web {
     /// Whether the page in front waits for an answer (`true`: it wants a text typed).
     pub(crate) fn asked_here(&self) -> Option<bool> {
         let t = self.tabs.peek().filter(|t| t.own.is_none())?;
-        self.asked.list.iter().find(|q| q.tab == t.id).map(|q| q.kind == "prompt")
+        let script = self.asked.list.iter().find(|q| q.tab == t.id).map(|q| q.kind == "prompt");
+        script.or_else(|| self.asked.wants.iter().any(|w| w.tab == t.id).then_some(false))
+    }
+
+    /// A page wants something: answered at once if the site was answered before.
+    pub(crate) fn page_wants(&mut self, tab: u32, number: u32, kinds: Vec<String>) {
+        let uri = self.tabs.list.iter().find(|t| t.id == tab).map(|t| t.uri.clone()).unwrap_or_default();
+        let known = crate::shield::site(&uri).and_then(|h| self.prefs.sites.get(&h)?.answer(&kinds));
+        match known {
+            Some(yes) => self.tell(format_args!("grant {number} {}", u8::from(yes))),
+            None => self.asked.want(tab, number, kinds),
+        }
+    }
+
+    /// The card that asks; `None` from the keys: nothing pressed, `Some(false)`: Esc, "not this time".
+    fn permission_question(&mut self, ui: &mut Ui<'_>, w: f32, top: f32, host: &mut Host, key: Option<bool>) {
+        let Some((tab, uri)) = self.tabs.peek().filter(|t| t.own.is_none()).map(|t| (t.id, t.uri.clone())) else { return };
+        let Some(at) = self.asked.wants.iter().position(|q| q.tab == tab) else { return };
+        let kinds = self.asked.wants[at].kinds.clone();
+        let lines: Vec<&str> = crate::sites::PERMISSIONS.iter().filter(|p| kinds.iter().any(|k| k == p.0)).map(|p| p.1).collect();
+        let ink = ui.ink;
+        let width = 380.0f32.min(w - 24.0);
+        let height = 60.0 + lines.len() as f32 * 22.0 + 60.0;
+        let r = [((w - width) / 2.0).round(), top + 24.0, width, height];
+        ui.sheet(r, 16.0);
+        let title = chebrium::i18n::trf("{} wants to", &[site(&uri).to_string()]);
+        let title = fit(ui, &title, 15.0, true, width - 40.0);
+        ui.text_raw(r[0] + 20.0, r[1] + 32.0, &title, 15.0, true, ink, 0.95, Align::Left);
+        let mut y = r[1] + 62.0;
+        for line in lines {
+            ui.text_raw(r[0] + 20.0, y, &chebrium::i18n::tr(line), 13.5, false, ink, 0.82, Align::Left);
+            y += 22.0;
+        }
+        let by = r[1] + r[3] - 46.0;
+        // (no key allows: a page must not get the camera from an Enter meant for something else)
+        let mut once = key == Some(false);
+        let mut said = None;
+        if ui.button([r[0] + width - 112.0, by, 92.0, 32.0], "Allow", true) {
+            said = Some(true);
+        }
+        if ui.button([r[0] + width - 212.0, by, 92.0, 32.0], "Block", false) {
+            said = Some(false);
+        }
+        if ui.button([r[0] + 20.0, by, 92.0, 32.0], "Not Now", false) {
+            once = true;
+        }
+        if said.is_none() && !once {
+            return;
+        }
+        let want = self.asked.wants.remove(at);
+        // (a page that is not a site, a file say, is asked again every time)
+        if let Some((yes, host_name)) = said.zip(crate::shield::site(&uri)) {
+            let rules = self.prefs.sites.entry(host_name).or_default();
+            rules.allow.extend(want.kinds.iter().map(|k| (k.clone(), yes)));
+            self.apply_prefs();
+            self.tell_sites();
+        }
+        self.tell(format_args!("grant {} {}", want.number, u8::from(said == Some(true))));
+        ui.click = false;
+        host.redraw = true;
+    }
+
+    /// A notification of a page, shown by the desktop; only a site that was allowed gets here.
+    pub(crate) fn page_notifies(&self, tab: u32, title: &str, body: &str) {
+        let from = self.tabs.list.iter().find(|t| t.id == tab).map(|t| site(&t.uri).to_string()).unwrap_or_default();
+        let socket = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
+        // (the desktop reads markup in the text)
+        let plain = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;");
+        let args = [format!("--app-name=Memrium Web · {from}"), "--".into(), plain(title), plain(body)];
+        memrium_core::fsops::spawn_own("notify-send", &args, &socket);
     }
 
     pub(crate) fn script_question(&mut self, ui: &mut Ui<'_>, w: f32, top: f32, host: &mut Host) {
         let key = self.asked.key.take();
         let Some((tab, from)) = self.tabs.peek().filter(|t| t.own.is_none()).map(|t| (t.id, site(&t.uri).to_string())) else { return };
-        let Some(at) = self.asked.list.iter().position(|q| q.tab == tab) else { return };
+        let Some(at) = self.asked.list.iter().position(|q| q.tab == tab) else { return self.permission_question(ui, w, top, host, key) };
         let ink = ui.ink;
         let width = 440.0f32.min(w - 24.0);
         let (kind, number, text) = (self.asked.list[at].kind.clone(), self.asked.list[at].number, self.asked.list[at].text.clone());

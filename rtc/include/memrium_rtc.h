@@ -18,6 +18,7 @@ enum {
     MEMRIUM_RTC_DATA,
     MEMRIUM_RTC_CHANNEL_CLOSED,
     MEMRIUM_RTC_FAILED,         /* data: why */
+    MEMRIUM_RTC_CANDIDATE,      /* data: one of our addresses, as SDP says it */
 };
 
 typedef void (*MemriumRtcCallback)(void *user, int kind, uint32_t channel, int binary, const uint8_t *data, size_t len);
@@ -36,7 +37,10 @@ int memrium_rtc_answer(const MemriumRtc *peer, const char *answer);
 int memrium_rtc_candidate(const MemriumRtc *peer, const char *candidate);
 
 /* the channel's number, or -1 */
-int memrium_rtc_channel(const MemriumRtc *peer, const char *label);
+/* (max_life in ms, max_retransmits, id: -1 when not given) */
+int memrium_rtc_channel(const MemriumRtc *peer, const char *label, const char *protocol, int ordered, int max_life,
+                        int max_retransmits, int id);
+void memrium_rtc_channel_close(const MemriumRtc *peer, uint32_t channel);
 void memrium_rtc_send(const MemriumRtc *peer, uint32_t channel, int binary, const uint8_t *data, size_t len);
 
 #ifdef __cplusplus

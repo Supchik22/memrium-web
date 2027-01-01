@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::channel::ChannelId;
+pub use str0m::channel::{ChannelConfig, Reliability};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
@@ -24,6 +25,8 @@ pub enum Notice {
     ChannelOpen { channel: u32, label: String },
     Data { channel: u32, binary: bool, data: Vec<u8> },
     ChannelClosed { channel: u32 },
+    /// An address of ours, told once our description is made (it is in the description too).
+    Candidate(String),
     /// The connection is over for good (an error in the protocol).
     Failed(String),
 }
@@ -36,7 +39,8 @@ enum Command {
     Accept(String, Reply<String>),
     Answer(String, Reply<()>),
     Candidate(String, Reply<()>),
-    Channel(String, Reply<u32>),
+    Channel(ChannelConfig, Reply<u32>),
+    CloseChannel(u32),
     Send { channel: u32, binary: bool, data: Vec<u8> },
     Close,
 }
@@ -53,18 +57,19 @@ impl Peer {
         let mut rtc = Rtc::new(Instant::now());
         let stop = Arc::new(AtomicBool::new(false));
         let mut sockets = Vec::new();
+        let mut candidates = Vec::new();
         for ip in addresses(loopback) {
             let Ok(socket) = UdpSocket::bind((ip, 0)) else { continue };
             let local = socket.local_addr().map_err(text)?;
             let Ok(candidate) = Candidate::host(local, "udp") else { continue };
-            rtc.add_local_candidate(candidate);
+            candidates.extend(rtc.add_local_candidate(candidate).map(|c| c.to_sdp_string()));
             listen(socket.try_clone().map_err(text)?, local, commands.clone(), stop.clone());
             sockets.push((local, socket));
         }
         if sockets.is_empty() {
             return Err("no network address to connect from".into());
         }
-        let state = State { rtc, sockets, notify: Box::new(notify), channels: Vec::new(), waiting: Vec::new(), pending: None, negotiated: false };
+        let state = State { candidates, rtc, sockets, notify: Box::new(notify), channels: Vec::new(), waiting: Vec::new(), pending: None, offered: None, negotiated: false };
         let thread = thread::spawn(move || {
             state.run(inbox);
             stop.store(true, Ordering::Relaxed);
@@ -99,7 +104,15 @@ impl Peer {
     }
 
     pub fn channel(&self, label: &str) -> Result<u32, String> {
-        self.ask(|r| Command::Channel(label.into(), r))
+        self.channel_with(ChannelConfig { label: label.into(), ..Default::default() })
+    }
+
+    pub fn channel_with(&self, config: ChannelConfig) -> Result<u32, String> {
+        self.ask(|r| Command::Channel(config, r))
+    }
+
+    pub fn close_channel(&self, channel: u32) {
+        let _ = self.commands.send(Command::CloseChannel(channel));
     }
 
     pub fn send(&self, channel: u32, binary: bool, data: &[u8]) {
@@ -155,10 +168,14 @@ struct State {
     notify: Box<dyn FnMut(Notice) + Send>,
     /// Our channel number is the index; `None` until str0m has the channel.
     channels: Vec<Option<ChannelId>>,
-    /// Channels asked for before the first offer: number and label.
-    waiting: Vec<(u32, String)>,
+    /// Channels asked for before the first offer, with their numbers.
+    waiting: Vec<(u32, ChannelConfig)>,
+    /// Ours, not yet told.
+    candidates: Vec<String>,
     pending: Option<SdpPendingOffer>,
     negotiated: bool,
+    /// The offer already made, while nothing was added: asked again, it is the same one.
+    offered: Option<String>,
 }
 
 impl State {
@@ -201,30 +218,48 @@ impl State {
                 let input = Input::Receive(Instant::now(), Receive { proto: Protocol::Udp, source, destination: local, contents });
                 self.rtc.handle_input(input).map_err(text)?;
             }
-            Command::Offer(reply) => drop(reply.send(self.offer())),
+            Command::Offer(reply) => {
+                let offer = self.offer();
+                let made = offer.is_ok();
+                drop(reply.send(offer));
+                if made {
+                    self.tell_candidates();
+                }
+            }
             Command::Accept(offer, reply) => {
                 let answer = SdpOffer::from_sdp_string(&offer).map_err(text).and_then(|o| self.rtc.sdp_api().accept_offer(o).map_err(text));
-                self.negotiated |= answer.is_ok();
+                let made = answer.is_ok();
+                self.negotiated |= made;
                 drop(reply.send(answer.map(|a| a.to_sdp_string())));
+                if made {
+                    self.tell_candidates();
+                }
             }
             Command::Answer(answer, reply) => drop(reply.send(self.answer(&answer))),
             Command::Candidate(candidate, reply) => {
                 let added = Candidate::from_sdp_string(&candidate).map_err(text).map(|c| self.rtc.add_remote_candidate(c));
                 drop(reply.send(added));
             }
-            Command::Channel(label, reply) => {
+            Command::Channel(config, reply) => {
                 let number = self.channels.len() as u32;
+                self.offered = None;
                 if self.negotiated {
                     let mut change = self.rtc.sdp_api();
-                    let id = change.add_channel(label);
+                    let id = change.add_channel_with_config(config);
                     // the first channel of a connection made without any needs a new offer
                     self.pending = change.apply().map(|(_, pending)| pending);
                     self.channels.push(Some(id));
                 } else {
                     self.channels.push(None);
-                    self.waiting.push((number, label));
+                    self.waiting.push((number, config));
                 }
                 drop(reply.send(Ok(number)));
+            }
+            Command::CloseChannel(channel) => {
+                self.waiting.retain(|w| w.0 != channel);
+                if let Some(id) = self.channels.get(channel as usize).copied().flatten() {
+                    self.rtc.direct_api().close_data_channel(id);
+                }
             }
             Command::Send { channel, binary, data } => {
                 let id = self.channels.get(channel as usize).copied().flatten();
@@ -238,13 +273,18 @@ impl State {
     }
 
     fn offer(&mut self) -> Result<String, String> {
+        if let Some(offer) = &self.offered {
+            return Ok(offer.clone());
+        }
         let mut change = self.rtc.sdp_api();
-        for (number, label) in &self.waiting {
-            self.channels[*number as usize] = Some(change.add_channel(label.clone()));
+        for (number, config) in &self.waiting {
+            self.channels[*number as usize] = Some(change.add_channel_with_config(config.clone()));
         }
         let (offer, pending) = change.apply().ok_or("nothing to offer: make a channel first")?;
         self.pending = Some(pending);
-        Ok(offer.to_sdp_string())
+        let offer = offer.to_sdp_string();
+        self.offered = Some(offer.clone());
+        Ok(offer)
     }
 
     fn answer(&mut self, answer: &str) -> Result<(), String> {
@@ -252,8 +292,15 @@ impl State {
         let pending = self.pending.take().ok_or("no offer is waiting for an answer")?;
         self.rtc.sdp_api().accept_answer(pending, answer).map_err(text)?;
         self.negotiated = true;
+        self.offered = None;
         self.waiting.clear();
         Ok(())
+    }
+
+    fn tell_candidates(&mut self) {
+        for candidate in std::mem::take(&mut self.candidates) {
+            (self.notify)(Notice::Candidate(candidate));
+        }
     }
 
     fn number(&mut self, id: ChannelId) -> u32 {

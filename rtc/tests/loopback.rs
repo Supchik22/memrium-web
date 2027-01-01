@@ -56,3 +56,21 @@ fn wrong_input_is_an_answer_not_a_crash() {
     assert!(a.answer("nonsense").is_err());
     assert!(a.candidate("nonsense").is_err());
 }
+
+#[test]
+fn candidates_are_told_and_a_channel_closes() {
+    let (a, from_a) = peer();
+    let (b, from_b) = peer();
+    let channel = a.channel("gone").unwrap();
+    let answer = b.accept(&a.offer().unwrap()).unwrap();
+    let candidate = wait(&from_a, |n| match n {
+        Notice::Candidate(c) => Some(c),
+        _ => None,
+    });
+    assert!(candidate.starts_with("candidate:"), "{candidate}");
+    a.answer(&answer).unwrap();
+    wait(&from_b, |n| matches!(n, Notice::ChannelOpen { .. }).then_some(()));
+    wait(&from_a, |n| matches!(n, Notice::ChannelOpen { .. }).then_some(()));
+    a.close_channel(channel);
+    wait(&from_b, |n| matches!(n, Notice::ChannelClosed { .. }).then_some(()));
+}
